@@ -6,6 +6,7 @@ from itertools import zip_longest
 from urllib.parse import parse_qs, urlsplit
 
 from corpus import connect
+from discovery import VENUES
 from research import digest, search
 from routes import url_key
 
@@ -30,6 +31,26 @@ def query_for(target):
     return " ".join(terms)
 
 
+def result_race(target):
+    key = target.get("origin", "")
+    if target.get("stage") == "result" and re.fullmatch(r"\d{12}", key) and key[8:10] in VENUES:
+        return key
+    return None
+
+
+def race_search(key, target):
+    # The stored result sheet is in finish order. Its first named runner is a search
+    # lead for the race, without attributing a story or a quotation to every runner.
+    with connect() as c:
+        row = c.execute("""SELECT data->'horses'->0->>'name' AS runner FROM observations
+                           WHERE family='rosters' AND id=%s AND data->>'stage'='result'""",
+                        ("jra-" + key + "-result",)).fetchone()
+    subject = f"{key[:4]}年{int(key[4:6])}月{int(key[6:8])}日 {VENUES[key[8:10]]}{int(key[10:])}R"
+    lead = f'"{row["runner"]}"' if row and row["runner"] else target.get("race", "競馬")
+    query = f"{lead} {subject} レース後 コメント -site:netkeiba.com"
+    return subject, query
+
+
 def publisher(url):
     host = (urlsplit(url).hostname or "").removeprefix("www.")
     return "netkeiba.com" if host.endswith(".netkeiba.com") else host
@@ -45,6 +66,9 @@ def article_candidate(result):
     except ValueError:
         return False
     if re.search(r"(?:^|\.)(?:youtube\.com|youtu\.be|x\.com|instagram\.com|tiktok\.com)$", host):
+        return False
+    if (parsed.hostname == "race.netkeiba.com" and path.startswith(("/race/", "/yoso/"))
+            or path.startswith("/db/race/")):
         return False
     if re.search(r"/(?:horse|horses|belong_horse|shutuba|racecard)(?:/|$)", path):
         return False
@@ -104,14 +128,16 @@ async def recorded_search(plan_id, subject, query, limit=8):
 
 
 async def step(target, plan):
-    query = query_for(target)
-    result = await recorded_search(plan["id"], target["name"], query)
+    race = result_race(target)
+    context = race_search(race, target) if race and target["type"] == "web_refine" else None
+    subject, query = context or (target["name"], query_for(target))
+    result = await recorded_search(plan["id"], subject, query)
     observation = result.get("search_id")
-    report = dict(search_query=query, observations=[observation] if observation else [],
+    report = dict(search_query=query, search_subject=subject, observations=[observation] if observation else [],
                   search_status=result["status"], reused_search=bool(result.get("reused")))
     if result["status"] not in ("ok", "zero"):
         return dict(report, route_status="search_wait"), []
-    subject_key = str(target.get("horse_id") or target["name"])
+    subject_key = "race/" + race if context else str(target.get("horse_id") or target["name"])
     seen = set()
     groups = {}
     for rank, item in enumerate(result["results"], 1):
@@ -121,7 +147,7 @@ async def step(target, plan):
         if key in seen:
             continue
         seen.add(key)
-        article = dict(type="selected_article", source="search", name=target["name"],
+        article = dict(type="selected_article", source="search", name=subject,
                        url=item["url"], title=item["title"], search_id=observation,
                        rank=rank, queue_key="web-article/" + digest(subject_key + "/" + key))
         groups.setdefault(publisher(item["url"]), []).append(article)
@@ -133,7 +159,7 @@ async def step(target, plan):
     follow = [item for group in zip_longest(*ordered) for item in group if item is not None]
     if target["type"] != "web_refine" and len(hosts - {"netkeiba.com"}) < 2:
         refine = dict(target, type="web_refine", source="yahoo", parent_search=observation,
-                      queue_key="web-refine/" + digest(subject_key))
+                      queue_key="web-race/" + race if race else "web-refine/" + digest(subject_key))
         if len(hosts) == 1:
             refine["exclude_host"] = next(iter(hosts))
         elif target["type"] != "horse_web" and ("netkeiba.com" in hosts or not hosts):

@@ -36,6 +36,7 @@ class ArticleSearchTests(unittest.TestCase):
             ("https://example.jp/news/1?utm_source=x", "新馬戦"),
             ("https://example.jp/news/2", "新馬戦後"),
             ("https://example.org/articles/22", "厩舎を訪問"),
+            ("https://race.netkeiba.com/race/comment.html?race_id=1", "厩舎コメント | 京都"),
         ]]
         result, work = self.run_step(rows)
         self.assertEqual(result["publishers"], ["example.jp", "example.org"])
@@ -60,6 +61,20 @@ class ArticleSearchTests(unittest.TestCase):
         when = datetime.now(timezone.utc) + timedelta(days=2)
         self.assertGreater(horse_search.retry_seconds(dict(status="rate_limited", detail=f"retryable_at={when.isoformat()}")), 170000)
 
+    def test_sparse_result_horses_share_one_race_search(self):
+        origin = dict(type="horse", stage="result", origin="202611290801", source="yahoo")
+        _, first = self.run_step([], dict(origin, name="馬一"), "zero")
+        _, second = self.run_step([], dict(origin, name="馬二"), "zero")
+        self.assertEqual(first[0]["queue_key"], second[0]["queue_key"])
+        db = Mock()
+        db.execute.return_value.fetchone.return_value = {"runner": "結果表の先頭馬"}
+        from contextlib import nullcontext
+        with patch.object(horse_search, "connect", return_value=nullcontext(db)):
+            result, _ = self.run_step([], first[0], "zero")
+        self.assertEqual(result["search_subject"], "2026年11月29日 京都1R")
+        self.assertIn("結果表の先頭馬", result["search_query"])
+        self.assertNotIn("馬一", result["search_query"])
+
     def test_original_production_id_opens_with_yahoo_even_for_an_old_caller(self):
         roster = Mock()
         roster.read_bytes.return_value = gzip.compress(json.dumps({"horses":[{"horse_id":"42","name":"馬","years":["2018"]}]}).encode())
@@ -75,6 +90,21 @@ class ArticleSearchTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1", "requires isolated PostgreSQL")
 class StoredSearchTests(unittest.TestCase):
+    def test_fresh_runs_alternate_new_and_previously_searched_horses(self):
+        from corpus import connect
+        from profile_db import trial
+
+        self.assertTrue(trial())
+        ident = jobs.create("history", "two old and two new", "operation", [
+            dict(type=kind, source="yahoo", name=str(i)) for i,kind in enumerate(("horse","horse","horse_web","horse_web"))
+        ], {"horse_search":"yahoo"})
+        with patch.object(jobs,"execute",return_value=({"route_status":"ok"}, [])):
+            for _ in range(2):
+                jobs.run(ident, 1)
+        with connect() as c:
+            self.assertEqual([r["position"] for r in c.execute(
+                "SELECT position FROM work_items WHERE plan_id=%s AND state='done' ORDER BY position", (ident,))], [0,2])
+
     def test_refused_news_search_holds_just_that_route(self):
         from corpus import connect
         from profile_db import trial

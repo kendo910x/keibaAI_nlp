@@ -579,6 +579,16 @@ def run(ident, steps=None, respect_stop=False):
                 item = c.execute(eligible + lane + " ORDER BY position LIMIT 1",(ident,)).fetchone()
                 if not item and lane:
                     item = c.execute(eligible+" ORDER BY position LIMIT 1",(ident,)).fetchone()
+                if item and item["target"].get("source") == "yahoo" and item["target"]["type"] in ("horse", "horse_web"):
+                    # A provider slot may open between worker invocations. Finish weak results
+                    # and alternate old/new horses even when the in-process step count resets.
+                    by_type = eligible + " AND target->>'type'=%s AND target->>'source'='yahoo' ORDER BY position LIMIT 1"
+                    preferred = c.execute(by_type, (ident, "web_refine")).fetchone()
+                    kind = item["target"]["type"]
+                    if not preferred and p["input"].get("last_web_seed") == kind:
+                        other = "horse_web" if kind == "horse" else "horse"
+                        preferred = c.execute(by_type, (ident, other)).fetchone()
+                    item = preferred or item
             else:
                 item = c.execute("SELECT * FROM work_items w WHERE plan_id=%s AND state IN ('queued','working') ORDER BY "
                                  +priority+" LIMIT 1",(ident,)).fetchone()
@@ -697,6 +707,11 @@ def run(ident, steps=None, respect_stop=False):
                     elif not result.get("failed"):
                         state = "done"
                 add_targets(c, p, more)
+                target = item["target"]
+                if state == "done" and target.get("source") == "yahoo" and target["type"] in ("horse","horse_web"):
+                    p["input"]["last_web_seed"] = target["type"]
+                    c.execute("UPDATE plans SET input=jsonb_set(input,'{last_web_seed}',%s) WHERE id=%s",
+                              (Jsonb(target["type"]), ident))
                 c.execute(
                     "UPDATE work_items SET state=%s,result=%s,updated_at=now() WHERE plan_id=%s AND position=%s",
                     (state, Jsonb(result), ident, pos),
