@@ -1249,7 +1249,11 @@ def run_detail(c, ident, q):
                       ("待機対象 / 失敗単位",f"{progress['held']:,} / {progress['failures']:,}"),
                       ("直近の作業完了 JST",stamp(progress["last_finished"]))]
             if p["kind"]=="history":
-                fields.insert(0,("名簿の初回探索済み / 残る馬",f"{progress['searched']:,} / {progress['horses']-progress['searched']:,} 頭"))
+                method = "Yahoo初回検索済み" if p["input"].get("horse_search") == "yahoo" else "初回探索済み"
+                fields.insert(0,("名簿の"+method+" / 残る馬",f"{progress['searched']:,} / {progress['horses']-progress['searched']:,} 頭"))
+            if p["input"].get("horse_search") == "yahoo":
+                searches = c.execute("SELECT count(*) AS n FROM agent_searches WHERE plan_id=%s", (ident,)).fetchone()
+                fields.append(("計画に記録したYahoo検索", f"{searches['n']:,} 件（検索結果の再利用を含む）"))
             fields.extend((ESC(w["source"]+" の待機"),ESC(w["reason"])+"　"+stamp(w["retry_at"])) for w in waits)
             h += panel("原文収集の進捗・記事解釈は保留",rows(fields))
     fixed = p["scope"] == "saved_versions"

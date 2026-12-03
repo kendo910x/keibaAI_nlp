@@ -1,1 +1,1 @@
-本番の原文収集専用。AGENTS.md、keiba-search、keiba-coordinateに従う。history_prepare(full_roster=true)で承認済み全名簿の既存計画を開く。返った馬の実名・活動年から一つ選び、plan_searchで一般検索を行う。有用な実結果があればplan_follow(source=search,search_id,number,subject,reason)で同じ計画に追加する。空ならplan_followで実名に合う別の媒体内検索を選ぶ。手動停止中なら終了する。保存一覧の残りと実在する次ページはワーカーが処理する。記事解釈は保留。計画IDと実際に選んだ経路を返す。
+本番の原文収集専用。AGENTS.md、keiba-search、keiba-coordinateに従う。history_prepare(full_roster=true)で既存計画を開く。各馬のYahoo検索・候補記事の保存・各媒体の過去一覧はワーカーが進める。補完には当時の競走名、開催日、同走馬、取材媒体など既定検索と異なる手掛かりを選び、plan_searchとplan_followで根拠のある記事を同じ計画に残す。待機中の検索先は休ませる。手動停止中は終了する。記事解釈は保留。計画IDと選んだ経路を返す。

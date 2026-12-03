@@ -5,7 +5,9 @@ from corpus import connect
 # Calendar and race-card work belongs to the same publisher as its news route.
 # Independently chosen web results may come from unrelated hosts.
 WAIT_SOURCE_SQL = """CASE WHEN w.target->>'type'='selected_article'
-    THEN lower(split_part(w.target->>'url','/',3)) ELSE coalesce(w.target->>'source','lab') END"""
+    THEN lower(split_part(w.target->>'url','/',3))
+    WHEN w.target->>'source'='net' AND w.target->>'type' IN ('horse','page') THEN 'net-news-search'
+    ELSE coalesce(w.target->>'source','lab') END"""
 
 
 def controls(c):
@@ -151,14 +153,19 @@ def progress(c, ident):
         f"""SELECT count(*) FILTER(WHERE state IN ('done','partial','failed')) AS finished,
         count(*) FILTER(WHERE state IN ('working','queued')) AS pending,
         count(*) FILTER(WHERE target ? 'horse_id' AND target->>'type'='horse') horses,
-        count(*) FILTER(WHERE target ? 'horse_id' AND target->>'type'='horse' AND state IN ('done','failed','partial')) searched,
+        count(*) FILTER(WHERE target ? 'horse_id' AND (
+          (target->>'type' IN ('horse','horse_web') AND target->>'source'='yahoo' AND state='done')
+          OR (target->>'type'='horse' AND state IN ('done','failed','partial') AND NOT EXISTS
+              (SELECT FROM plans p WHERE p.id=%s AND p.input->>'horse_search'='yahoo')
+              AND target->>'source' IS DISTINCT FROM 'yahoo'))) searched,
         coalesce(sum((target->>'count')::int-(target->>'offset')::int) FILTER
-          (WHERE target->>'type'='listing' AND state IN ('queued','working')),0) candidates,
+          (WHERE target->>'type'='listing' AND state IN ('queued','working')),0)
+          + count(*) FILTER(WHERE target->>'type'='selected_article' AND state IN ('queued','working')) candidates,
         count(*) FILTER(WHERE state IN ('queued','working') AND (ready_at>now() OR EXISTS
           (SELECT FROM route_waits h WHERE h.source IN ('*',{WAIT_SOURCE_SQL}) AND h.retry_at>now()))) held,
         count(*) FILTER(WHERE state IN ('failed','partial')) failures,
         coalesce(sum((result->>'saved')::int),0) saved,coalesce(sum((result->>'known')::int),0) reused,
         max(updated_at) FILTER(WHERE state IN ('done','partial','failed')) last_finished
         FROM work_items w WHERE plan_id=%s""",
-        (ident,),
+        (ident,ident),
     ).fetchone()

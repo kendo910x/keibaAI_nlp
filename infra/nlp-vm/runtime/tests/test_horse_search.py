@@ -1,0 +1,125 @@
+"""Horse discovery must reach other publishers, preserve old work and respect refusals."""
+
+import asyncio
+import gzip
+import json
+import os
+import sys
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+from uuid import NAMESPACE_URL, uuid4, uuid5
+
+runtime = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(runtime))
+repo = next((p for p in runtime.parents if (p / "poc/search_research").is_dir()), None)
+if repo:
+    sys.path.insert(0, str(repo / "poc/search_research"))
+os.environ.setdefault("KEIBA_RESEARCH_DIR", "/tmp/keiba-search-fixtures")
+
+import horse_search
+import jobs
+
+
+class ArticleSearchTests(unittest.TestCase):
+    def run_step(self, rows, target=None, status="ok"):
+        returned = dict(status=status, search_id="observation", results=rows)
+        target = target or dict(type="horse", name="架空馬", horse_id="42", source="yahoo")
+        with patch.object(horse_search, "recorded_search", AsyncMock(return_value=returned)):
+            return asyncio.run(horse_search.step(target, {"id": "plan"}))
+
+    def test_article_links_keep_publishers_and_skip_profiles_and_duplicate_url(self):
+        rows = [dict(url=url,title=title) for url,title in [
+            ("https://db.netkeiba.com/horse/42/", "架空馬 | 競走馬データ"),
+            ("https://example.jp/news/1", "新馬戦"),
+            ("https://example.jp/news/1?utm_source=x", "新馬戦"),
+            ("https://example.jp/news/2", "新馬戦後"),
+            ("https://example.org/articles/22", "厩舎を訪問"),
+        ]]
+        result, work = self.run_step(rows)
+        self.assertEqual(result["publishers"], ["example.jp", "example.org"])
+        self.assertEqual([w["rank"] for w in work], [2, 5, 4])
+        self.assertTrue(all(w["search_id"] == "observation" for w in work))
+
+    def test_refine_uses_actual_race_or_career_year_and_rotates_the_publisher(self):
+        target = dict(type="horse", name="架空馬", source="yahoo", last="20180421", race="京都記念")
+        row = dict(url="https://news.netkeiba.com/?pid=news_view&no=1", title="京都記念")
+        result, (_, refine) = self.run_step([row], target)
+        self.assertIn("京都記念", result["search_query"])
+        query = horse_search.query_for(refine)
+        self.assertIn("2018", query)
+        self.assertIn("-site:netkeiba.com", query)
+        _, follow = self.run_step([], refine, "zero")
+        self.assertEqual(follow, [])
+        self.assertIn("-site:netkeiba.com", horse_search.query_for(dict(target, type="horse_web")))
+
+    def test_blocked_search_is_pending_and_honours_a_later_retry_time(self):
+        result, follow = self.run_step([], status="blocked")
+        self.assertEqual((result["route_status"], follow), ("search_wait", []))
+        when = datetime.now(timezone.utc) + timedelta(days=2)
+        self.assertGreater(horse_search.retry_seconds(dict(status="rate_limited", detail=f"retryable_at={when.isoformat()}")), 170000)
+
+    def test_original_production_id_opens_with_yahoo_even_for_an_old_caller(self):
+        roster = Mock()
+        roster.read_bytes.return_value = gzip.compress(json.dumps({"horses":[{"horse_id":"42","name":"馬","years":["2018"]}]}).encode())
+        with patch.object(jobs, "history_roster_file", return_value=roster), patch.object(jobs, "create") as create:
+            jobs.history(source="net", media=["lab"])
+        definition = create.call_args.args[4]
+        old = {**definition, "source": "net"}
+        old.pop("horse_search")
+        original_id = uuid5(NAMESPACE_URL, "keiba-history/" + json.dumps(old, sort_keys=True))
+        self.assertEqual(create.call_args.kwargs["ident"], str(original_id))
+        self.assertEqual(create.call_args.args[3][0]["source"], "yahoo")
+
+
+@unittest.skipUnless(os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1", "requires isolated PostgreSQL")
+class StoredSearchTests(unittest.TestCase):
+    def test_refused_news_search_holds_just_that_route(self):
+        from corpus import connect
+        from profile_db import trial
+
+        self.assertTrue(trial())
+        ident = jobs.create("history", "refused listing", "operation",
+                            [dict(type="page", source="net", name="馬"),
+                             dict(type="selected_article", source="search", name="馬", url="https://other.example/article/1", title="談話")], {})
+        with patch.object(jobs.raw_pages, "page_step", return_value=({"route_status":"http_403"}, [])), \
+             patch.object(jobs, "capture_url", return_value={"status":"ok","known":True,"capture_id":"old"}):
+            jobs.run(ident, 2)
+        with connect() as c:
+            self.assertEqual([r["state"] for r in c.execute("SELECT state FROM work_items WHERE plan_id=%s ORDER BY position", (ident,))], ["queued", "done"])
+            self.assertTrue(c.execute("SELECT retry_at>now()+interval '23 hours' ok FROM route_waits WHERE source='net-news-search'").fetchone()["ok"])
+
+    def test_worker_cache_lineage_and_provider_only_hold(self):
+        from corpus import connect
+        from profile_db import trial
+        from research import save
+
+        self.assertTrue(trial())
+        name = "試験馬" + uuid4().hex[:6]
+        target = dict(type="horse", name=name, source="yahoo", horse_id="42")
+        ident = jobs.create("history", "isolated Yahoo", "operation", [target], {"horse_search": "yahoo"})
+        observed = dict(subject=name, query=horse_search.query_for(target), requested=8, status="ok",
+                        observed_at=datetime.now(timezone.utc).isoformat(),
+                        results=[dict(url="https://publisher.example/news/2",title="架空の取材")])
+        doc = save("searches", observed)
+        with patch.object(horse_search, "search", AsyncMock(return_value=dict(
+                search_id=doc["id"], status="ok", results=observed["results"]))) as provider:
+            jobs.run(ident, 1)
+            other = jobs.create("daily", "same query", "operation", [], {})
+            cached = asyncio.run(horse_search.recorded_search(other, name, observed["query"]))
+            self.assertTrue(cached["reused"])
+            self.assertEqual(provider.await_count, 1)
+        with connect() as c:
+            rows = c.execute("SELECT target,state,result FROM work_items WHERE plan_id=%s ORDER BY position", (ident,)).fetchall()
+            self.assertEqual(rows[0]["state"], "done")
+            self.assertEqual(rows[1]["target"]["search_id"], doc["id"])
+            self.assertEqual(rows[2]["target"]["type"], "web_refine")
+            self.assertEqual(c.execute("SELECT count(*) n FROM agent_searches WHERE search_id=%s", (doc["id"],)).fetchone()["n"], 2)
+            c.execute("UPDATE route_waits SET retry_at=now() WHERE source='yahoo'")
+        blocked = dict(search_id=uuid4().hex,status="blocked",results=[],detail="http=403")
+        with patch.object(horse_search, "search", AsyncMock(return_value=blocked)):
+            asyncio.run(horse_search.recorded_search(other, name, "別の競走"))
+        with connect() as c:
+            self.assertTrue(c.execute("SELECT retry_at>now()+interval '23 hours' ok FROM route_waits WHERE source='yahoo'").fetchone()["ok"])
+            self.assertFalse(c.execute("SELECT 1 FROM route_waits WHERE source='*' AND retry_at>now()").fetchone())

@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 from psycopg.types.json import Jsonb
 
 import discovery
+import horse_search
 import raw_control
 import raw_pages
 from corpus import connect
@@ -70,7 +71,10 @@ def status(ident):
     return {**p, "items": {r["state"]: r["n"] for r in counts}, "next": nxt}
 
 
-def history(limit=None, year=None, source="net", media=(), media_only=False):
+def history(limit=None, year=None, source=None, media=(), media_only=False):
+    source = source or ("net" if limit or media_only else "yahoo")
+    if not limit and not media_only and source == "net":
+        source = "yahoo"  # Older production callers spelled out the previous default.
     content = history_roster_file().read_bytes()
     data = json.loads(gzip.decompress(content))
     horses = [h for h in data["horses"] if not year or year in h["years"]]
@@ -124,12 +128,18 @@ def history(limit=None, year=None, source="net", media=(), media_only=False):
         "media": list(media),
         "source": source,
     }
+    identity = definition
+    if source == "yahoo" and not limit and not media_only:
+        # Keep the same roster, work positions and plan URL across the search upgrade.
+        identity = {**definition, "source": "net"}
     ident = str(
         uuid.uuid5(
             uuid.NAMESPACE_URL,
-            "keiba-history/" + json.dumps(definition, sort_keys=True),
+            "keiba-history/" + json.dumps(identity, sort_keys=True),
         )
     )
+    if source == "yahoo":
+        definition["horse_search"] = source
     return create(
         "history",
         "JRA出走履歴からの過去記事探索",
@@ -247,6 +257,7 @@ def daily(
             "day": day,
             "sources": list(sources),
             "name_budget": 2 if scope == "review" else name_budget,
+            **({"horse_search": "yahoo"} if scope == "operation" else {}),
         },
         "hermes",
         uid,
@@ -293,8 +304,13 @@ def execute(target, p, *, recover_orphan=False):
     typ = target["type"]
     more = []
     production = p["scope"] == "operation" and p["kind"] in ("history","daily")
+    if p["kind"] in ("history","daily") and target.get("source") == "yahoo" and typ in ("horse", "horse_web", "web_refine"):
+        return asyncio.run(horse_search.step(target, p))
     if production and typ in ("horse","media","page"):
-        return raw_pages.page_step(target,p)
+        result, more = raw_pages.page_step(target,p)
+        if target.get("source") == "net" and result["route_status"] in ("http_401", "http_403"):
+            result["deferred"] = "net_search_refused"
+        return result, more
     if typ == "horse":
         r = discovery.horse_route(
             target, target.get("source", "net"), target.get("limit", 4)
@@ -310,6 +326,8 @@ def execute(target, p, *, recover_orphan=False):
             "known": int(hit["known"]),
             "failed": int(not good and hit["status"] != "metadata_only"),
         }
+        if production and hit["status"] in ("http_401", "http_403"):
+            r["deferred"] = "article_refused"
     elif typ == "media":
         r = discovery.media_route(target)
         if (
@@ -404,7 +422,7 @@ def execute(target, p, *, recover_orphan=False):
                 {
                     "type": "horse",
                     "name": name,
-                    "source": "net",
+                    "source": "yahoo" if production else "net",
                     "race": target["race"],
                     "day": target["key"][:8],
                     "origin": target["key"], "stage": target["stage"],
@@ -551,6 +569,13 @@ def run(ident, steps=None, respect_stop=False):
                     (SELECT FROM route_waits h WHERE h.source IN ('*',{raw_control.WAIT_SOURCE_SQL}) AND h.retry_at>now())"""
                 # Spend most turns consuming already discovered pages, while regularly starting roster seeds.
                 lane = " AND (target ? 'queue_key')" if n % 5 else ""
+                if p["scope"] == "operation":
+                    if n % 5 == 1:
+                        lane = " AND target->>'type' IN ('selected_article','web_refine')"
+                    elif n % 5 == 2:
+                        lane = " AND target->>'type'='horse_web'"
+                    elif lane:
+                        lane += " AND target->>'type'<>'horse_web'"
                 item = c.execute(eligible + lane + " ORDER BY position LIMIT 1",(ident,)).fetchone()
                 if not item and lane:
                     item = c.execute(eligible+" ORDER BY position LIMIT 1",(ident,)).fetchone()
@@ -648,9 +673,15 @@ def run(ident, steps=None, respect_stop=False):
                 if collecting and result.get("stopped_before_batch"):
                     state = "queued"
                 deferred = result.get("deferred") or result.get("route_status")
-                if collecting and (result.get("service_failure") or deferred in ("http_429","http_503","cooldown")):
+                if collecting and deferred == "search_wait":
+                    # recorded_search already set the provider wait; this horse is still pending.
+                    state = "queued"
+                    result.pop("failed", None)
+                if collecting and (result.get("service_failure") or deferred in ("http_429","http_503","cooldown","net_search_refused","article_refused")):
                     from routes import retry_seconds
                     seconds = retry_seconds(result.get("retry_after"),300 if result.get("service_failure") else 90)
+                    if deferred in ("net_search_refused", "article_refused"):
+                        seconds = max(seconds, 86400)
                     c.execute(
                         f"""INSERT INTO route_waits (source,retry_at,reason)
                         SELECT CASE WHEN %s THEN '*' ELSE {raw_control.WAIT_SOURCE_SQL} END,
@@ -660,7 +691,7 @@ def run(ident, steps=None, respect_stop=False):
                             retry_at=greatest(route_waits.retry_at,excluded.retry_at),reason=excluded.reason""",
                         (bool(result.get("service_failure")),seconds,result.get("error") or deferred,ident,pos),
                     )
-                    if not more:
+                    if not more and deferred != "article_refused":
                         state = "queued"
                         c.execute("UPDATE work_items SET ready_at=now()+%s*interval '1 second' WHERE plan_id=%s AND position=%s",(seconds,ident,pos))
                     elif not result.get("failed"):
@@ -692,7 +723,7 @@ def main():
     h.add_argument("--limit", type=int)
     h.add_argument("--year")
     h.add_argument("--media", action="append", choices=discovery.MEDIA)
-    h.add_argument("--source", choices=("net", "blog"), default="net")
+    h.add_argument("--source", choices=("yahoo", "net", "blog"))
     h.add_argument("--media-only", action="store_true")
     v = sub.add_parser("coverage")
     v.add_argument("sample", type=Path)

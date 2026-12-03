@@ -12,6 +12,7 @@ from mcp.server.fastmcp import FastMCP
 from discovery import MEDIA, card, horse_route, media_route
 from corpus import connect
 from jobs import JST, add_targets, daily, history, run, status
+from horse_search import recorded_search
 from profile_db import trial
 from plan_sources import PlanSession
 from raw_control import check_plan
@@ -44,7 +45,7 @@ def trial_request():
 
 
 def history_prepare(
-    limit: int | None = None, source: str = "net", full_roster: bool = False
+    limit: int | None = None, source: str | None = None, full_roster: bool = False
 ) -> dict:
     """Open the authorized historical roster prefix. Return the real names and active years."""
     if trial():
@@ -52,12 +53,16 @@ def history_prepare(
         if full_roster or limit not in (None, designated):
             raise ValueError("Use the designated trial roster size")
         limit = designated
-    elif not collection_policy().get("article_interpretation",False) and (not full_roster or source!="net"):
+        source = source or "net"
+    elif not collection_policy().get("article_interpretation",False) and (not full_roster or source not in (None, "net", "yahoo")):
         raise ValueError("Open the fixed production roster with full_roster=true; add other routes to that plan")
+    elif full_roster and source in (None, "net"):
+        source = "yahoo"
+    source = source or "net"
     if (
         (limit is None) != full_roster
         or (limit is not None and limit < 1)
-        or source not in ("net", "blog")
+        or source not in ("net", "blog", "yahoo")
     ):
         raise ValueError("Choose a positive roster size and a supported source")
     ident = history(limit, source=source)
@@ -113,6 +118,8 @@ def plan_step(plan_id: str, count: int = 1) -> dict:
 async def plan_search(plan_id: str, subject: str, query: str) -> dict:
     """Search the public web for an agent-selected horse/race and record the actual query under its plan."""
     check_plan(plan_id)
+    if not trial():
+        return await recorded_search(plan_id, subject, query, 6)
     result = await search(subject, query, 6)
     with connect() as c:
         c.execute(
