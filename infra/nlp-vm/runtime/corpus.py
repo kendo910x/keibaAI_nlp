@@ -10,18 +10,41 @@ from urllib.parse import urlsplit
 
 import psycopg
 from psycopg.rows import dict_row
-from psycopg.types.json import Jsonb
+from psycopg.types.json import Jsonb, set_json_dumps
 from profile_db import credentials
 
 
+def postgres_text(value):
+    """Show a raw NUL at its original position in the database's text representation."""
+    return value.replace("\x00", "\u2400")
+
+
+def _postgres_value(value):
+    if isinstance(value, str):
+        return postgres_text(value)
+    if isinstance(value, dict):
+        return {_postgres_value(k): _postgres_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_postgres_value(item) for item in value]
+    return value
+
+
+def _dump_json(value):
+    return json.dumps(_postgres_value(value))
+
+
 def connect(reader=False):
-    return psycopg.connect(
+    connection = psycopg.connect(
         **credentials(reader),
         connect_timeout=6,
         row_factory=dict_row,
         application_name="keiba-reading" if reader else "keiba-collection",
         options="-c search_path=collection,pg_catalog -c timezone=Asia/Tokyo",
     )
+    if not reader:
+        # Capture evidence, work targets and work results also contain publisher text.
+        set_json_dumps(_dump_json, connection)
+    return connection
 
 
 def article_day(label):
@@ -39,6 +62,10 @@ def persist(c, family, rec, origin):
     from routes import url_key
 
     if family == "captures":
+        # The original file and its content-derived version ID retain the exact input.
+        # Only the text columns need a separate projection from the JSONB adapter.
+        rec = {k: postgres_text(v) if isinstance(v, str) else v
+               for k, v in rec.items() if k != "response"}
         requested = rec["url"]
         url = rec.get("final_url") or requested
         key, host = url_key(url), urlsplit(url).hostname or "不明"

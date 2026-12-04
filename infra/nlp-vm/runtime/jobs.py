@@ -15,13 +15,14 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from psycopg import DataError
 from psycopg.types.json import Jsonb
 
 import discovery
 import horse_search
 import raw_control
 import raw_pages
-from corpus import connect
+from corpus import connect, postgres_text
 from research import ROOT, digest, interpret, interpretation_config, read, require_interpretation
 from routes import capture_url, collect, history_roster_file
 
@@ -316,7 +317,13 @@ def execute(target, p, *, recover_orphan=False):
             target, target.get("source", "net"), target.get("limit", 4)
         )
     elif typ == "selected_article":
-        hit = capture_url(target["name"], target["url"], target["title"])
+        try:
+            hit = capture_url(target["name"], target["url"], target["title"])
+        except DataError as exc:
+            # Repeating one article's invalid data cannot repair it. Connection
+            # failures still propagate to the worker's shared retry handling.
+            return {"route_status": "invalid_article_data", "failed": 1,
+                    "error": postgres_text(f"{type(exc).__name__}: {exc}")[:550]}, []
         good = hit["status"] in ("ok", "partial")
         r = {
             "route_status": hit["status"],

@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 from contextlib import nullcontext
 from pathlib import Path
@@ -26,6 +27,56 @@ import routes
 
 
 class RawRouteTests(unittest.TestCase):
+    def test_selected_article_data_error_is_local_and_outage_propagates(self):
+        from psycopg import DataError, OperationalError
+
+        target = dict(type="selected_article", name="馬", url="https://example.test/a", title="記事")
+        plan = dict(kind="daily", scope="operation")
+        with patch.object(jobs, "capture_url", side_effect=DataError("invalid \x00input")):
+            result, further = jobs.execute(target, plan)
+        self.assertEqual((result["route_status"], result["failed"], further), ("invalid_article_data", 1, []))
+        self.assertFalse(result.get("service_failure"))
+        self.assertNotIn("\x00", result["error"])
+        with patch.object(jobs, "capture_url", side_effect=OperationalError("connection lost")):
+            with self.assertRaises(OperationalError):
+                jobs.execute(target, plan)
+
+    @unittest.skipUnless(os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1", "requires isolated PostgreSQL")
+    def test_nul_article_preserves_raw_version_and_can_be_reused(self):
+        import corpus
+        from psycopg.types.json import Jsonb
+        from profile_db import trial
+
+        self.assertTrue(trial())
+        url = "https://example.test/articles/" + uuid4().hex
+        page = BeautifulSoup("<article><h1>馬\x00名</h1><p>前\x00後 / \\u0000 / ␀</p></article>", "html.parser")
+        target = dict(type="selected_article", name="馬", url=url, title="記事")
+        plan = dict(kind="daily", scope="operation")
+        with (
+            corpus.connect() as c, c.transaction(force_rollback=True), TemporaryDirectory() as directory,
+            patch.object(corpus, "connect", return_value=nullcontext(c)),
+            patch.object(research, "ROOT", Path(directory)),
+            patch.object(research, "SERVER", True), patch.object(routes, "SERVER", True),
+            patch.object(routes, "get_html", return_value=(url, page)) as fetch,
+        ):
+            first, _ = jobs.execute(target, plan)
+            again, _ = jobs.execute(target, plan)
+            self.assertEqual((first["saved"], again["known"], fetch.call_count), (1, 1, 1))
+            hit = first["hits"][0]
+            raw = research.read("captures", hit["capture_id"])
+            self.assertIn("前\x00後", raw["body"])
+            self.assertEqual(raw["version_id"], research.digest(url + "\n" + raw["body"]))
+            # Replaying the original file uses the same capture and version.
+            corpus.persist(c, "captures", raw, "server")
+            saved = c.execute("""SELECT v.id,v.body,v.title,c.evidence FROM captures c
+                JOIN versions v ON v.id=c.version_id WHERE c.id=%s""", (hit["capture_id"],)).fetchone()
+            self.assertEqual(saved["id"], raw["version_id"])
+            self.assertEqual(saved["body"], raw["body"].replace("\x00", "␀"))
+            self.assertIn(r"\u0000", saved["body"])
+            self.assertEqual((saved["title"], saved["evidence"]["title"]), ("馬␀名", "馬␀名"))
+            stored_work = c.execute("SELECT %s::jsonb AS result", (Jsonb(first),)).fetchone()["result"]
+            self.assertEqual(stored_work["hits"][0]["title"], "馬␀名")
+
     def test_visible_navigation_and_complete_saved_candidates(self):
         root = "https://www.keibalab.jp/topics/backnumber.html"
         page = BeautifulSoup(
