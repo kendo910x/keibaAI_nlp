@@ -28,6 +28,8 @@ from routes import capture_url, collect, history_roster_file
 
 JST = ZoneInfo("Asia/Tokyo")
 TERMINAL = ("done", "partial", "failed")
+ARTICLE_FIRST_RETRY = 3600
+ARTICLE_REPEAT_RETRY = 86400
 
 
 def create(kind, label, scope, targets, definition, owner="cli", ident=None):
@@ -318,7 +320,8 @@ def execute(target, p, *, recover_orphan=False):
         )
     elif typ == "selected_article":
         try:
-            hit = capture_url(target["name"], target["url"], target["title"])
+            hit = capture_url(target["name"], target["url"], target["title"],
+                              revisit=target.get("revisit", False), listing_id=target.get("listing_id"))
         except DataError as exc:
             # Repeating one article's invalid data cannot repair it. Connection
             # failures still propagate to the worker's shared retry handling.
@@ -335,6 +338,8 @@ def execute(target, p, *, recover_orphan=False):
         }
         if production and hit["status"] in ("http_401", "http_403"):
             r["deferred"] = "article_refused"
+        elif production and hit.get("deferred") == "article_transport":
+            r["deferred"] = "article_transport"
     elif typ == "media":
         r = discovery.media_route(target)
         if (
@@ -377,8 +382,19 @@ def execute(target, p, *, recover_orphan=False):
             r["stopped_before_batch"] = b.get("stopped") and b["next_offset"] == target["offset"]
             if r["deferred"]:
                 r["failed"] -= 1
-        if b["remaining"] and b["next_offset"] > target["offset"] and (production or not r["failed"]):
-            more.append({**target, "offset": b["next_offset"], "queue_key": f"slice/{target['listing_id']}/{b['next_offset']}"})
+        next_offset, remaining = b["next_offset"], b["remaining"]
+        if production and r.get("deferred") == "article_transport":
+            # Retain this candidate separately so the rest of the listing can advance.
+            hit = batch["results"][-1]
+            more.append(dict(type="selected_article", source=target["source"], name=batch["subject"],
+                             listing_id=target["listing_id"], url=hit["url"], title=hit["title"],
+                             revisit=hit["revisit"], retry_capture_id=hit["capture_id"],
+                             queue_key=f"article-retry/{target['listing_id']}/{next_offset}"))
+            next_offset += 1
+            remaining -= 1
+            r.update(next_offset=next_offset, deferred=None)
+        if remaining and next_offset > target["offset"] and (production or not r["failed"]):
+            more.append({**target, "offset": next_offset, "queue_key": f"slice/{target['listing_id']}/{next_offset}"})
     elif typ == "interpret":
         # Shared with the native Cron invocation. Separate processes cannot claim this GPU slot at once.
         options = {}
@@ -461,8 +477,9 @@ def add_targets(c, p, targets):
             if budget is not None and c.execute("SELECT count(*) n FROM work_items WHERE plan_id=%s AND target->>'type'='horse' AND NOT (target ? 'decision')",(ident,)).fetchone()["n"] >= budget:
                 continue
         c.execute(
-            "INSERT INTO work_items(plan_id,position,target) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
-            (ident, pos, Jsonb(target)),
+            """INSERT INTO work_items(plan_id,position,target,ready_at)
+               VALUES (%s,%s,%s,now()+%s*interval '1 second') ON CONFLICT DO NOTHING""",
+            (ident, pos, Jsonb(target), ARTICLE_FIRST_RETRY if target.get("retry_capture_id") else None),
         )
         pos += 1
 
@@ -694,7 +711,20 @@ def run(ident, steps=None, respect_stop=False):
                     # recorded_search already set the provider wait; this horse is still pending.
                     state = "queued"
                     result.pop("failed", None)
-                if collecting and (result.get("service_failure") or deferred in ("http_429","http_503","cooldown","net_search_refused","article_refused")):
+                if collecting and deferred == "article_transport":
+                    previous = item["result"] or {}
+                    # A worker upgraded in place may already have recorded this same failed fetch.
+                    legacy_repeat = previous.get("service_failure") and any(
+                        hit.get("status") == result["route_status"] for hit in previous.get("hits", []))
+                    repeated = (previous.get("deferred") == "article_transport" or legacy_repeat
+                                or item["target"].get("retry_capture_id"))
+                    seconds = ARTICLE_REPEAT_RETRY if repeated else ARTICLE_FIRST_RETRY
+                    result["retry_after"] = seconds
+                    result.pop("failed", None)
+                    state = "queued"
+                    c.execute("UPDATE work_items SET ready_at=now()+%s*interval '1 second' WHERE plan_id=%s AND position=%s",
+                              (seconds, ident, pos))
+                elif collecting and (result.get("service_failure") or deferred in ("http_429","http_503","cooldown","net_search_refused","article_refused")):
                     from routes import retry_seconds
                     seconds = retry_seconds(result.get("retry_after"),300 if result.get("service_failure") else 90)
                     if deferred in ("net_search_refused", "article_refused"):

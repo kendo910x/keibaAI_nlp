@@ -1,6 +1,7 @@
 """Regression tests for production stopping, page continuity and the interpretation guard."""
 
 import asyncio
+import errno
 import os
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 from bs4 import BeautifulSoup
 
 runtime = Path(__file__).resolve().parents[1]
@@ -27,6 +29,15 @@ import routes
 
 
 class RawRouteTests(unittest.TestCase):
+    def test_article_transport_scope(self):
+        self.assertTrue(routes.article_endpoint_error(httpx.ReadTimeout("timed out")))
+        self.assertTrue(routes.article_endpoint_error(httpx.ConnectError("[Errno 111] Connection refused")))
+        for error in (httpx.PoolTimeout("pool"), httpx.ProxyError("proxy"), OSError(errno.ENOSPC, "disk")):
+            self.assertFalse(routes.article_endpoint_error(error))
+        error = httpx.ConnectError("local network down")
+        error.__cause__ = OSError(errno.ENETUNREACH, "network unreachable")
+        self.assertFalse(routes.article_endpoint_error(error))
+
     def test_selected_article_data_error_is_local_and_outage_propagates(self):
         from psycopg import DataError, OperationalError
 
@@ -299,3 +310,62 @@ class PersistedControlTests(unittest.TestCase):
             jobs.create("daily", "blocked", "operation", [], {})
         raw_control.change("resume-all")
         self.assertEqual(jobs.status(ident)["items"], {"done": 1, "queued": 2})
+
+
+@unittest.skipUnless(os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1", "requires isolated PostgreSQL")
+class TransportWorkerTests(unittest.TestCase):
+    def test_failed_urls_release_other_articles_and_rejoin_the_same_plan(self):
+        from corpus import connect
+        from profile_db import trial
+
+        self.assertTrue(trial())
+        suffix = uuid4().hex
+        bad = "https://first.test/refused/" + suffix
+        good = "https://second.test/article/" + suffix
+        slow = "https://third.test/timeout/" + suffix
+        tail = "https://third.test/next/" + suffix
+        listing = research.save("listings", dict(subject="馬", candidates=[
+            dict(url=slow, title="更新された記事"), dict(url=tail, title="後続記事")]))
+
+        def selected(url):
+            return dict(type="selected_article", source="search", name="馬", url=url, title="検証記事")
+
+        ident = jobs.create("daily", "article retry fixture", "operation", [
+            selected(bad), selected(good), dict(type="listing", source="fixture", listing_id=listing["id"], offset=0),
+        ], {})
+        errors = {bad: httpx.ConnectError("[Errno 111] Connection refused"), slow: httpx.ReadTimeout("timed out")}
+
+        def fetch(url):
+            if url in errors:
+                raise errors[url]
+            return url, BeautifulSoup("<article><p>保存を確認する本文</p></article>", "html.parser")
+
+        with patch.object(routes, "get_html", side_effect=fetch) as fetched:
+            self.assertEqual(jobs.run(ident, steps=6)["items"], {"done": 3, "queued": 2})
+            self.assertCountEqual([call.args[0] for call in fetched.call_args_list], [bad, good, slow, tail])
+            with connect() as c:
+                pending = c.execute("""SELECT target, result, ready_at BETWEEN now()+interval '59 min'
+                    AND now()+interval '61 min' AS held FROM work_items WHERE plan_id=%s AND state='queued'""",
+                    (ident,)).fetchall()
+                self.assertTrue(all(row["held"] for row in pending))
+                retry = next(row["target"] for row in pending if row["target"]["url"] == slow)
+                self.assertEqual((retry["listing_id"], retry["revisit"]), (listing["id"], True))
+                self.assertEqual(research.read("captures", retry["retry_capture_id"])["status"], "timed out")
+                self.assertFalse(c.execute("SELECT 1 FROM route_waits WHERE source='*' AND retry_at>now()").fetchone())
+                urls = c.execute("SELECT source_url FROM versions WHERE source_url IN (%s,%s)", (good,tail)).fetchall()
+                self.assertCountEqual([row["source_url"] for row in urls], [good,tail])
+                # Advance only these fixture items to their first due time.
+                c.execute("UPDATE work_items SET ready_at=now() WHERE plan_id=%s AND state='queued'", (ident,))
+            del errors[slow]
+            self.assertEqual(jobs.run(ident, steps=3)["items"], {"done": 4, "queued": 1})
+            with connect() as c:
+                remaining = c.execute("""SELECT target->>'url' AS url, result->>'retry_after' AS delay,
+                    ready_at>now()+interval '23 hours' AS held FROM work_items WHERE plan_id=%s AND state='queued'""",
+                    (ident,)).fetchone()
+                self.assertEqual(remaining, dict(url=bad, delay="86400", held=True))
+                recovered = c.execute("""SELECT evidence->>'listing_id' AS listing FROM captures
+                    WHERE requested_key=%s AND version_id IS NOT NULL""", (slow,)).fetchone()
+                self.assertEqual(recovered["listing"], listing["id"])
+                c.execute("UPDATE work_items SET ready_at=now() WHERE plan_id=%s AND state='queued'", (ident,))
+            del errors[bad]
+            self.assertEqual(jobs.run(ident, steps=2)["state"], "done")

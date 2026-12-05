@@ -1,5 +1,6 @@
 """Find public article links and collect their text before doing model inference."""
 
+import errno
 import gzip
 import json
 import os
@@ -46,6 +47,25 @@ class Unavailable(Exception):
     def __init__(self, reason, retry_after=None):
         super().__init__(reason)
         self.retry_after = retry_after
+
+
+def article_endpoint_error(exc):
+    """Identify a failed article connection while preserving shared resource failures."""
+    if isinstance(exc, socket.gaierror):
+        return exc.errno == socket.EAI_NONAME
+    if not isinstance(exc, (httpx.ConnectError, httpx.ReadError, httpx.WriteError,
+                            httpx.ConnectTimeout, httpx.ReadTimeout, httpx.WriteTimeout,
+                            httpx.RemoteProtocolError)):
+        return False
+    cause = exc
+    while cause is not None:
+        if isinstance(cause, OSError) and cause.errno in (
+            errno.ENETDOWN, errno.ENETUNREACH, errno.EADDRNOTAVAIL, errno.EMFILE,
+            errno.ENFILE, errno.ENOBUFS, errno.ENOMEM, socket.EAI_AGAIN,
+        ):
+            return False
+        cause = cause.__cause__ or cause.__context__
+    return True
 
 
 def url_key(url):
@@ -320,7 +340,10 @@ def article(subject, url, title, listing_id=None):
             rec["source_selector"] = layout[0]
     except (Unavailable, httpx.HTTPError, OSError, ValueError) as exc:
         rec["status"] = str(exc) or type(exc).__name__
-        rec["service_failure"] = isinstance(exc, (httpx.TransportError, OSError))
+        if article_endpoint_error(exc):
+            rec["deferred"] = "article_transport"
+        else:
+            rec["service_failure"] = isinstance(exc, (httpx.TransportError, OSError))
         if getattr(exc, "retry_after", None):
             rec["retry_after"] = exc.retry_after
     rec.update(observed_at=now(), seconds=round(time.monotonic()-start, 2))
@@ -339,6 +362,7 @@ def collect(listing_id: str, offset: int = 0, limit: int = 20, revisit: bool = F
     retry_current = False
     retry_after = None
     service_failure = False
+    deferred = None
     stopped = False
     for hit in source["candidates"][offset:offset + limit]:
         if stop_check and stop_check():
@@ -355,9 +379,13 @@ def collect(listing_id: str, offset: int = 0, limit: int = 20, revisit: bool = F
         if rec["status"] in ("ok", "partial"):
             known[key] = known[url_key(rec["final_url"])] = rec["id"]
         service_failure = bool(rec.get("service_failure"))
-        retry_current = service_failure or rec["status"] in ("http_429", "http_503","cooldown")
+        retry_current = service_failure or rec.get("deferred") == "article_transport" or rec["status"] in ("http_429", "http_503","cooldown")
         if retry_current or rec["status"] in ("http_403", "http_401"):
             retry_after = rec.get("retry_after")
+            if retry_current:
+                deferred = rec.get("deferred") or rec["status"]
+            if deferred == "article_transport":
+                results[-1].update(title=hit["title"], revisit=update)
             break
     cursor = offset + len(results) - int(retry_current)
     record = save("batches", dict(listing_id=listing_id, subject=source["subject"], offset=offset,
@@ -366,18 +394,19 @@ def collect(listing_id: str, offset: int = 0, limit: int = 20, revisit: bool = F
     counts = {s: sum(row["status"] == s for row in results) for s in {row["status"] for row in results}}
     return dict(batch_id=record["id"], counts=counts, next_offset=cursor,
                 remaining=len(source["candidates"])-cursor, retry_after=retry_after, examples=results[:4],
-                deferred=results[-1]["status"] if retry_current else None, service_failure=service_failure,
+                deferred=deferred, service_failure=service_failure,
                 stopped=stopped)
 
 
-def capture_url(subject: str, url: str, title: str = "", revisit: bool = False) -> dict:
+def capture_url(subject: str, url: str, title: str = "", revisit: bool = False, *, listing_id=None) -> dict:
     """Capture an article URL found on a public page. Reuse a stored URL by default."""
     key = url_key(url)
     prior_id = known_articles([key]).get(key)
     prior = read("captures", prior_id) if prior_id else None
-    rec = prior if prior and not revisit else article(subject, url, title)
+    rec = prior if prior and not revisit else article(subject, url, title, listing_id)
     return dict(capture_id=rec["id"], status=rec["status"], known=bool(prior and rec.get("version_id")==prior["version_id"]),
                 revisited=bool(prior and revisit),retry_after=rec.get("retry_after"),service_failure=rec.get("service_failure",False),
+                deferred=rec.get("deferred"),
                 url=rec.get("final_url", url), title=rec["title"], chars=len(rec.get("body", "")))
 
 
