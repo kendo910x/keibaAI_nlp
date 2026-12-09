@@ -155,7 +155,51 @@ def get_html(url):
     raise Unavailable("redirect_limit")
 
 
-def rendered_html(url, selector):
+def browser_http_evidence(response, page):
+    """Describe the main navigation without retaining cookies, raw headers or error text."""
+    from playwright.sync_api import Error as BrowserError
+
+    evidence = {"status": response.status, "cookie_sent": None}
+    try:
+        # The ordinary request.headers mapping omits security-related headers.
+        evidence["cookie_sent"] = bool(response.request.header_value("cookie"))
+    except BrowserError:
+        pass
+    if response.status not in (401, 403):
+        return evidence
+
+    headers = response.headers
+    for name in ("x-request-id", "cf-ray", "x-amz-cf-id"):
+        value = headers.get(name, "")
+        if re.fullmatch(r"[A-Za-z0-9_-]{8,96}={0,2}", value):
+            evidence.update(reference_source=name, reference_id=value)
+            break
+    try:
+        notice = page.locator("html").evaluate(
+            "node => (node.innerText || '').slice(0, 4096)", timeout=1000
+        )
+    except BrowserError:
+        notice = ""
+    for label, pattern in (
+        ("too_many_requests", r"too many requests|rate limit exceeded|リクエストが多すぎ"),
+        ("login_required", r"(?:login|authentication) required|ログインが必要"),
+        ("access_denied", r"access denied|\bforbidden\b|アクセスが拒否|アクセスを拒否"),
+    ):
+        if re.search(pattern, notice, re.I):
+            evidence["displayed_notice"] = label
+            break
+    if "reference_id" not in evidence:
+        match = re.search(
+            r"(?:\brequest id|\breference (?:id|number)|照会番号)\s*[:：#]\s*"
+            r"([0-9a-f]{16,64}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?=\s|$)",
+            notice, re.I,
+        )
+        if match:
+            evidence.update(reference_source="error_page", reference_id=match[1])
+    return evidence
+
+
+def rendered_html(url, selector, *, http_evidence=None):
     """Use the public page's visible DOM on a machine with Playwright and Edge."""
     from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout, sync_playwright
 
@@ -190,6 +234,8 @@ def rendered_html(url, selector):
             raise Unavailable("browser_navigation_failed") from exc
         if not response:
             raise Unavailable("browser_no_response")
+        if http_evidence is not None:
+            http_evidence.update(browser_http_evidence(response, page))
         if response.status != 200:
             record_limit(page.url,response.status,response.headers.get("retry-after"))
             raise Unavailable(f"http_{response.status}", response.headers.get("retry-after"))

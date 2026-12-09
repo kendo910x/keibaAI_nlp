@@ -90,7 +90,7 @@ def record_hourly_progress(c):
     for wait in waits:
         scope = "全経路" if wait["source"] == "*" else wait["source"]
         reason = wait["reason"].partition("\n")[0]
-        message = f"{scope}は{wait['retry_at']:%H:%M} JSTまで待機（{reason}）"
+        message = f"{scope}は{wait['retry_at']:%m/%d %H:%M} JSTまで待機（{reason}）"
         details.append(message)
         if wait["source"] == "*" and evidence:
             issues.append("共通障害")

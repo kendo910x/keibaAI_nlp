@@ -2,15 +2,18 @@
 
 import asyncio
 import errno
+import json
 import os
 import subprocess
 import sys
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tempfile import TemporaryDirectory
 from uuid import uuid4
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from bs4 import BeautifulSoup
@@ -29,6 +32,96 @@ import routes
 
 
 class RawRouteTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("KEIBA_BROWSER_EXECUTABLE"), "requires Chromium and Playwright")
+    def test_browser_listing_evidence_is_saved_without_session_secrets(self):
+        received = []
+        reference = "01234567-89ab-cdef-0123-456789abcdef"
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/denied")
+                    self.send_header("Set-Cookie", "session=fixture-private; Path=/; HttpOnly")
+                    self.end_headers()
+                    return
+                if self.path not in ("/plain", "/denied", "/ok"):
+                    self.send_error(404)
+                    return
+                received.append((self.path, bool(self.headers.get("Cookie"))))
+                self.send_response(200 if self.path == "/ok" else 403)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                if self.path == "/ok":
+                    body = '<a class="article" href="/article">sample</a>'
+                elif self.path == "/denied":
+                    body = f"<p>Too many requests</p><p>Request ID: {reference}</p>"
+                else:
+                    self.send_header("Retry-After", "90000")
+                    self.send_header("X-Request-ID", "fixture-request-123")
+                    self.send_header("Set-Cookie", "session=fixture-private")
+                    body = "<h1>Access denied</h1>"
+                self.end_headers()
+                self.wfile.write((body + "<p>fixture-private</p>").encode())
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, TemporaryDirectory() as folder, ExitStack() as stack:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            def only_fixture(url):
+                self.assertTrue(url.startswith(origin + "/"), url)
+
+            connection = None
+            if os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1":
+                import corpus
+                from profile_db import trial
+                self.assertTrue(trial())
+                connection = stack.enter_context(corpus.connect())
+                stack.enter_context(connection.transaction(force_rollback=True))
+                stack.enter_context(patch.object(corpus, "connect", return_value=nullcontext(connection)))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            plan = dict(id=uuid4(), kind="history", scope="operation", input={})
+            target = dict(type="horse", source="net", name="fixture")
+            records = []
+            try:
+                with (patch.object(research, "ROOT", Path(folder)), patch.object(research, "SERVER", connection is not None),
+                      patch.object(routes, "public_url", side_effect=only_fixture),
+                      patch.object(routes, "pace", side_effect=only_fixture)):
+                    for path, expected in (("/plain", "http_403"), ("/redirect", "http_403"), ("/ok", "ok")):
+                        with patch.object(raw_pages, "entry", return_value=(origin + path, "a.article")):
+                            result, _ = jobs.execute(target, plan)
+                        self.assertEqual(result["route_status"], expected)
+                        if expected == "http_403":
+                            self.assertEqual(result["deferred"], "net_search_refused")
+                        saved = research.read("listings", result["observations"][0])
+                        self.assertNotIn("fixture-private", json.dumps(saved))
+                        if connection is not None:
+                            row = connection.execute("SELECT data FROM observations WHERE family='listings' AND id=%s",
+                                                     (saved["id"],)).fetchone()
+                            self.assertEqual(row["data"], saved)
+                        records.append(saved)
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(received, [("/plain", False), ("/denied", True), ("/ok", False)])
+        self.assertEqual(records[0]["retry_after"], "90000")
+        self.assertEqual(records[0]["http_evidence"], dict(status=403, cookie_sent=False,
+                         reference_source="x-request-id", reference_id="fixture-request-123",
+                         displayed_notice="access_denied"))
+        self.assertEqual(records[1]["http_evidence"], dict(status=403, cookie_sent=True,
+                         reference_source="error_page", reference_id=reference, displayed_notice="too_many_requests"))
+        self.assertEqual(records[2]["http_evidence"], dict(status=200, cookie_sent=False))
+
+    @unittest.skipUnless(os.environ.get("KEIBA_BROWSER_EXECUTABLE"), "requires Playwright")
+    def test_unavailable_browser_evidence_is_unknown(self):
+        from playwright.sync_api import Error
+        response = Mock(status=403, headers={"x-request-id": "private value / not an id"})
+        response.request.header_value.side_effect = Error("closed")
+        page = Mock()
+        page.locator.return_value.evaluate.side_effect = Error("detached")
+        self.assertEqual(routes.browser_http_evidence(response, page), dict(status=403, cookie_sent=None))
+
     def test_article_transport_scope(self):
         self.assertTrue(routes.article_endpoint_error(httpx.ReadTimeout("timed out")))
         self.assertTrue(routes.article_endpoint_error(httpx.ConnectError("[Errno 111] Connection refused")))
@@ -219,7 +312,7 @@ class CollectionMonitoringTests(unittest.TestCase):
             self.assertEqual(raw_control.operating_status(c)[0], "ワーカー中断・再開待ち")
             c.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (str(ident),))
             self.assertEqual(raw_control.operating_status(c)[0], "原文を収集中")
-            c.execute("INSERT INTO route_waits VALUES ('*',now()+interval '5 minutes','fixture failure')")
+            c.execute("INSERT INTO route_waits VALUES ('*',now()+interval '1 day','fixture failure')")
             with patch.object(dashboard, "trial", return_value=False):
                 html = BeautifulSoup(dashboard.home(c), "html.parser")
             field = html.find("dt", string="運転状態")
@@ -231,6 +324,8 @@ class CollectionMonitoringTests(unittest.TestCase):
             first = observation()
             self.assertEqual(first["state"], "failed")
             self.assertIn("共通障害", first["detail"])
+            retry_at = c.execute("SELECT retry_at FROM route_waits WHERE source='*'").fetchone()["retry_at"]
+            self.assertIn(f"全経路は{retry_at:%m/%d %H:%M} JSTまで待機", first["detail"])
             c.execute("UPDATE route_waits SET retry_at=now()-interval '1 minute' WHERE source='*'")
             health.record_hourly_progress(c)
             self.assertEqual(observation(), first)

@@ -134,8 +134,12 @@ def page_step(target, plan):
         candidates=[],
         navigation=[],
     )
+    http_evidence = {}
     try:
-        final, soup = rendered_html(url, selector) if source == "net" else get_html(url)
+        if source == "net":
+            final, soup = rendered_html(url, selector, http_evidence=http_evidence)
+        else:
+            final, soup = get_html(url)
         rows = candidates(soup, selector, final)
         nav = next_page(soup, final, start)
         data.update(
@@ -156,6 +160,8 @@ def page_step(target, plan):
                 "browser_no_response",
             ),
         )
+    if http_evidence:
+        data["http_evidence"] = http_evidence
     saved = save("listings", data)
     result = dict(
         route_status=data["status"],
