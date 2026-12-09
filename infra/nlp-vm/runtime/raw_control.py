@@ -152,12 +152,11 @@ def progress(c, ident):
     return c.execute(
         f"""SELECT count(*) FILTER(WHERE state IN ('done','partial','failed')) AS finished,
         count(*) FILTER(WHERE state IN ('working','queued')) AS pending,
-        count(*) FILTER(WHERE target ? 'horse_id' AND target->>'type'='horse') horses,
-        count(*) FILTER(WHERE target ? 'horse_id' AND (
-          (target->>'type' IN ('horse','horse_web') AND target->>'source'='yahoo' AND state='done')
-          OR (target->>'type'='horse' AND state IN ('done','failed','partial') AND NOT EXISTS
-              (SELECT FROM plans p WHERE p.id=%s AND p.input->>'horse_search'='yahoo')
-              AND target->>'source' IS DISTINCT FROM 'yahoo'))) searched,
+        count(DISTINCT target->>'horse_id') FILTER(WHERE target->>'type'='horse') horses,
+        count(DISTINCT target->>'horse_id') FILTER(WHERE target->>'type' IN ('horse','horse_web')
+          AND state='done' AND result->>'route_status' IN ('ok','no_matching_links')
+          AND (target->>'source'='yahoo' OR (target->>'source'='net' AND NOT EXISTS
+              (SELECT FROM plans p WHERE p.id=%s AND p.input->>'horse_search'='yahoo')))) searched,
         coalesce(sum((target->>'count')::int-(target->>'offset')::int) FILTER
           (WHERE target->>'type'='listing' AND state IN ('queued','working')),0)
           + count(*) FILTER(WHERE target->>'type'='selected_article' AND state IN ('queued','working')) candidates,

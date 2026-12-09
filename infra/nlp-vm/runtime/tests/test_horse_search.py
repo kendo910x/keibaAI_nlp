@@ -75,17 +75,50 @@ class ArticleSearchTests(unittest.TestCase):
         self.assertIn("結果表の先頭馬", result["search_query"])
         self.assertNotIn("馬一", result["search_query"])
 
-    def test_original_production_id_opens_with_yahoo_even_for_an_old_caller(self):
+    def test_net_only_history_keeps_original_plan_id_for_an_old_caller(self):
         roster = Mock()
         roster.read_bytes.return_value = gzip.compress(json.dumps({"horses":[{"horse_id":"42","name":"馬","years":["2018"]}]}).encode())
         with patch.object(jobs, "history_roster_file", return_value=roster), patch.object(jobs, "create") as create:
-            jobs.history(source="net", media=["lab"])
+            jobs.history(source="yahoo", media=["lab"])
         definition = create.call_args.args[4]
-        old = {**definition, "source": "net"}
+        old = {**definition, "source": "net", "media": ["lab"]}
         old.pop("horse_search")
+        old.pop("history_search_deadline")
         original_id = uuid5(NAMESPACE_URL, "keiba-history/" + json.dumps(old, sort_keys=True))
         self.assertEqual(create.call_args.kwargs["ident"], str(original_id))
-        self.assertEqual(create.call_args.args[3][0]["source"], "yahoo")
+        self.assertEqual([(w["type"], w["source"]) for w in create.call_args.args[3]], [("horse", "net")])
+        self.assertEqual(definition["horse_search"], "net")
+        self.assertEqual(definition["media"], [])
+
+    def test_daily_keeps_yahoo_and_media(self):
+        with patch.object(jobs, "create") as create:
+            jobs.daily("2026-12-09", sources=["lab", "hochi"])
+        self.assertEqual(create.call_args.args[4]["horse_search"], "yahoo")
+        self.assertEqual({w["source"] for w in create.call_args.args[3] if w["type"] == "media"},
+                         {"lab", "hochi"})
+
+    def test_history_agent_preserves_the_daily_web_route(self):
+        from contextlib import nullcontext
+        import collection_mcp
+
+        db = Mock()
+        db.execute.return_value.fetchone.return_value = {"input": {"horse_search": "net"}}
+        with patch.object(collection_mcp, "check_plan", side_effect=["history", "daily"]), \
+             patch.object(collection_mcp, "trial", return_value=False), \
+             patch.object(collection_mcp, "connect", return_value=nullcontext(db)), \
+             patch.object(collection_mcp, "recorded_search", new_callable=AsyncMock) as yahoo:
+            with self.assertRaisesRegex(ValueError, "netkeiba"):
+                asyncio.run(collection_mcp.plan_search("history", "馬", "馬 競馬"))
+            yahoo.assert_not_awaited()
+            asyncio.run(collection_mcp.plan_search("daily", "馬", "馬 競馬"))
+            yahoo.assert_awaited_once_with("daily", "馬", "馬 競馬", 6)
+
+    def test_archive_matches_shared_suffixes_and_normalized_names(self):
+        from history_archive import HorseNames
+
+        names = HorseNames(["スター", "ブルースター", "スタート"])
+        self.assertEqual(names.matches("ﾌﾞﾙｰｽﾀｰが走る。スターも出走。"), {"スター", "ブルースター"})
+        self.assertEqual(names.matches("ブルー\nスタート"), {"スター", "スタート"})
 
 
 @unittest.skipUnless(os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1", "requires isolated PostgreSQL")

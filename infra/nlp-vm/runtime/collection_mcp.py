@@ -56,8 +56,8 @@ def history_prepare(
         source = source or "net"
     elif not collection_policy().get("article_interpretation",False) and (not full_roster or source not in (None, "net", "yahoo")):
         raise ValueError("Open the fixed production roster with full_roster=true; add other routes to that plan")
-    elif full_roster and source in (None, "net"):
-        source = "yahoo"
+    elif full_roster and source in (None, "net", "yahoo"):
+        source = "net"
     source = source or "net"
     if (
         (limit is None) != full_roster
@@ -117,8 +117,13 @@ def plan_step(plan_id: str, count: int = 1) -> dict:
 
 async def plan_search(plan_id: str, subject: str, query: str) -> dict:
     """Search the public web for an agent-selected horse/race and record the actual query under its plan."""
-    check_plan(plan_id)
+    kind = check_plan(plan_id)
     if not trial():
+        if kind == "history":
+            with connect() as c:
+                plan = c.execute("SELECT input FROM plans WHERE id=%s", (plan_id,)).fetchone()
+            if plan["input"].get("horse_search") == "net":
+                raise ValueError("The historical roster uses the netkeiba search queue")
         return await recorded_search(plan_id, subject, query, 6)
     result = await search(subject, query, 6)
     with connect() as c:
@@ -148,6 +153,8 @@ def plan_follow(
         ).fetchone()
         if not p or p["kind"] not in ("history", "daily") or p["stop_requested"]:
             raise ValueError("Choose an active collection plan")
+        if p["kind"] == "history" and p["input"].get("horse_search") == "net" and source != "net":
+            raise ValueError("Use netkeiba for this historical roster")
         if source == "search":
             if not c.execute(
                 "SELECT 1 FROM agent_searches WHERE plan_id=%s AND search_id=%s",

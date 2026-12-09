@@ -10,7 +10,8 @@ CREATE INDEX IF NOT EXISTS web_ready ON work_items(plan_id,(target->>'type'),pos
 CREATE TEMP TABLE web_plans ON COMMIT DROP AS
     SELECT id,kind FROM plans WHERE scope='operation' AND kind IN ('history','daily')
         AND state NOT IN ('done','failed','partial')
-        AND (kind='daily' OR input->>'source' IN ('net','yahoo')) FOR UPDATE;
+        AND (kind='daily' OR (input->>'source' IN ('net','yahoo')
+             AND input->>'horse_search' IS DISTINCT FROM 'net')) FOR UPDATE;
 
 WITH missing AS (
     SELECT w.plan_id,w.position,w.target FROM work_items w JOIN web_plans p ON p.id=w.plan_id

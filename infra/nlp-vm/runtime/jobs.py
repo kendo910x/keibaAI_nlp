@@ -75,9 +75,8 @@ def status(ident):
 
 
 def history(limit=None, year=None, source=None, media=(), media_only=False):
-    source = source or ("net" if limit or media_only else "yahoo")
-    if not limit and not media_only and source == "net":
-        source = "yahoo"  # Older production callers spelled out the previous default.
+    full_history = limit is None and not media_only and source in (None, "net", "yahoo")
+    source = "net" if full_history else source or "net"
     content = history_roster_file().read_bytes()
     data = json.loads(gzip.decompress(content))
     horses = [h for h in data["horses"] if not year or year in h["years"]]
@@ -88,8 +87,9 @@ def history(limit=None, year=None, source=None, media=(), media_only=False):
     work = (
         [] if media_only else [{"type": "horse", "source": source, **h} for h in horses]
     )
-    if not limit and not media and not media_only:
-        media = tuple(discovery.MEDIA)
+    identity_media = list(media or discovery.MEDIA) if full_history else list(media)
+    if full_history:
+        media = ()
     seeds = []
     years = sorted({y for h in horses for y in h["years"]}, reverse=True)
     for site in media:
@@ -131,18 +131,18 @@ def history(limit=None, year=None, source=None, media=(), media_only=False):
         "media": list(media),
         "source": source,
     }
-    identity = definition
-    if source == "yahoo" and not limit and not media_only:
-        # Keep the same roster, work positions and plan URL across the search upgrade.
-        identity = {**definition, "source": "net"}
+    # The first production plan included the media list in its permanent ID.
+    identity = {**definition, "media": identity_media} if full_history else definition
     ident = str(
         uuid.uuid5(
             uuid.NAMESPACE_URL,
             "keiba-history/" + json.dumps(identity, sort_keys=True),
         )
     )
-    if source == "yahoo":
+    if source == "yahoo" or full_history:
         definition["horse_search"] = source
+    if full_history:
+        definition["history_search_deadline"] = (datetime.now(JST) + timedelta(days=7)).isoformat()
     return create(
         "history",
         "JRA出走履歴からの過去記事探索",
@@ -600,6 +600,9 @@ def run(ident, steps=None, respect_stop=False):
                         lane = " AND target->>'type'='horse_web'"
                     elif lane:
                         lane += " AND target->>'type'<>'horse_web'"
+                if p["kind"] == "history" and p["input"].get("horse_search") == "net":
+                    lane = (" AND target->>'type'='horse' AND target ? 'horse_id'" if n % 5 != 4
+                            else " AND target->>'type' IN ('listing','page','selected_article')")
                 item = c.execute(eligible + lane + " ORDER BY position LIMIT 1",(ident,)).fetchone()
                 if not item and lane:
                     item = c.execute(eligible+" ORDER BY position LIMIT 1",(ident,)).fetchone()

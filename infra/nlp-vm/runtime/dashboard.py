@@ -27,6 +27,7 @@ SITES = {
     "www.keibalab.jp": "競馬ラボ",
 }
 ST = {
+    "superseded": "方針変更で対象外",
     "done": "完了",
     "partial": "一部失敗",
     "failed": "失敗",
@@ -1251,6 +1252,14 @@ def run_detail(c, ident, q):
             if p["kind"]=="history":
                 method = "Yahoo初回検索済み" if p["input"].get("horse_search") == "yahoo" else "初回探索済み"
                 fields.insert(0,("名簿の"+method+" / 残る馬",f"{progress['searched']:,} / {progress['horses']-progress['searched']:,} 頭"))
+                if p["input"].get("horse_search") == "net":
+                    fields.append(("過去分の検索方法", "netkeiba馬名検索。以前のYahoo検索成功も馬ID単位で計上"))
+                    fields.append(("初回検索の目標期限 JST", stamp(p["input"].get("history_search_deadline"))))
+                    archive = p["input"].get("history_archive_snapshot")
+                    if archive:
+                        fields.append(("保存済みnetkeiba記事の馬名照合",
+                            f"{archive['horses']:,} 頭を {archive['versions']:,} 版と照合し、"
+                            f"{archive['matched_horses']:,} 頭で表記が一致（初回検索数の集計外）"))
             if p["input"].get("horse_search") == "yahoo":
                 searches = c.execute("SELECT count(*) AS n FROM agent_searches WHERE plan_id=%s", (ident,)).fetchone()
                 fields.append(("計画に記録したYahoo検索", f"{searches['n']:,} 件（検索結果の再利用を含む）"))
