@@ -268,6 +268,71 @@ class HistoricalNewsRetryTests(unittest.TestCase):
 
 
 class RawRouteTests(unittest.TestCase):
+    def test_tospo_missing_body_saves_only_static_structure_on_the_ordinary_capture(self):
+        import corpus
+
+        race = "https://tospo-keiba.jp/race/123/race-detail/"
+        news = "https://tospo-keiba.jp/breaking_news/123"
+        outside = "https://example.test/article/123"
+        private_marker = "fixture-text-not-to-be-recorded"
+        script_shell = f"""<html><head><script type="module" src="/app.js"></script></head><body>
+            <nav>会員登録はこちら</nav><main></main><footer>この記事は有料会員限定</footer>
+            <div hidden><p>{private_marker}</p></div></body></html>"""
+        members = f"<main><h1>見出し</h1><p>この記事は<strong>有料会員限定</strong>です。</p><p>{private_marker}</p></main>"
+        static = f"<main><p>{private_marker}</p></main><script type='application/ld+json'>{{}}</script>"
+        cases = (
+            (race + "stable-comment", race + "stable-comment", script_shell, "article_element_missing", (1, 0, 0, False, True, False)),
+            (race + "training", race + "training", members, "article_element_missing", (1, 2, 2, True, False, True)),
+            (news, news, static, "article_element_missing", (1, 1, 1, True, False, False)),
+            (news, news, "<article><p>通常の本文</p></article>", "ok", None),
+            (news, outside, script_shell, "article_element_missing", None),
+            (outside, news, script_shell, "article_element_missing", None),
+            (news, news, None, "http_403", None),
+        )
+        with TemporaryDirectory() as folder, ExitStack() as stack:
+            db = None
+            if os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1":
+                from profile_db import trial
+                self.assertTrue(trial())
+                db = stack.enter_context(corpus.connect())
+                stack.enter_context(db.transaction(force_rollback=True))
+                stack.enter_context(patch.object(corpus, "connect", return_value=nullcontext(db)))
+            stack.enter_context(patch.object(research, "ROOT", Path(folder)))
+            stack.enter_context(patch.object(research, "SERVER", db is not None))
+            stack.enter_context(patch.object(routes, "known_articles", return_value={}))
+            target = dict(type="selected_article", source="search", name="fixture", title="fixture")
+            plan = dict(id="fixture", kind="daily", scope="operation", input={})
+            for url, final, html, status, expected in cases:
+                with self.subTest(url=url, final=final, status=status), patch.object(routes, "get_html") as fetch:
+                    if html is None:
+                        fetch.side_effect = routes.Unavailable(status)
+                    else:
+                        fetch.return_value = final, BeautifulSoup(html, "html.parser")
+                    result, _ = jobs.execute(dict(target, url=url), plan)
+                    hit = result["hits"][0]
+                    saved = research.read("captures", hit["capture_id"])
+                    self.assertEqual((saved["status"], hit["status"]), (status, status))
+                    fetch.assert_called_once_with(url)
+                    self.assertNotIn(private_marker, json.dumps(saved))
+                    if expected is None:
+                        self.assertNotIn("missing_article_structure", saved)
+                    else:
+                        mains, paragraphs, main_paragraphs, has_text, has_script, has_notice = expected
+                        self.assertEqual(saved["missing_article_structure"], dict(http_status=200, article_elements=0,
+                                         main_elements=mains, paragraphs=paragraphs, main_paragraphs=main_paragraphs,
+                                         has_static_text=has_text, has_executable_script=has_script, has_membership_notice=has_notice))
+                        self.assertNotIn("body", saved)
+                        self.assertNotIn("version_id", saved)
+                        if db is not None:
+                            row = db.execute("SELECT evidence,version_id FROM captures WHERE id=%s", (saved["id"],)).fetchone()
+                            self.assertEqual(row, {"evidence": saved, "version_id": None})
+            with patch.object(routes, "links_only", return_value=True), patch.object(routes, "get_html") as fetch:
+                result, _ = jobs.execute(dict(target, url=news), plan)
+                fetch.assert_not_called()
+                saved = research.read("captures", result["hits"][0]["capture_id"])
+                self.assertEqual(saved["status"], "metadata_only")
+                self.assertNotIn("missing_article_structure", saved)
+
     def test_browser_reported_denial_labels_only_on_empty_news_search(self):
         plan = dict(id="fixture", kind="history", scope="operation", input={})
         target = dict(type="horse", source="net", name="fixture")

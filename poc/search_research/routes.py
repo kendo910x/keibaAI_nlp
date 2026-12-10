@@ -513,6 +513,28 @@ def hochi_read_more(paragraph, final_url):
     return None
 
 
+def missing_tospo_article_structure(soup):
+    """Characterize the static HTML already received. Record only counts and flags."""
+    has_script = any(script.get("type", "").lower().split(";")[0].strip() in
+                     ("", "module", "text/javascript", "application/javascript")
+                     for script in soup.find_all("script"))
+    # Ignore page chrome, inactive elements, and text explicitly hidden in the supplied HTML.
+    for node in soup.select("head, header, nav, footer, aside, script, style, template, noscript, [hidden], [aria-hidden=true]"):
+        node.decompose()
+    for node in soup.select("[style]"):
+        if node.attrs is not None and re.search(r"display\s*:\s*none\b|visibility\s*:\s*hidden\b", node.get("style", ""), re.I):
+            node.decompose()
+    content = soup.body or soup
+    text = content.get_text(" ", strip=True)
+    membership_notice = re.search(
+        r"(?:この記事(?:の続き)?は|ここから先は|この先は|続きは)\s*(?:有料|プレミアム)?会員(?:限定|専用)"
+        r"|続きを読むには\s*(?:無料|有料)?(?:会員登録|ログイン)が必要", text)
+    return dict(http_status=200, article_elements=len(content.find_all("article")),
+                main_elements=len(content.find_all("main")), paragraphs=len(content.find_all("p")),
+                main_paragraphs=len(content.select("main p")), has_static_text=bool(text),
+                has_executable_script=has_script, has_membership_notice=bool(membership_notice))
+
+
 def article(subject, url, title, listing_id=None):
     start = time.monotonic()
     rec = dict(subject=subject, url=url, title=title, listing_id=listing_id,
@@ -562,6 +584,8 @@ def article(subject, url, title, listing_id=None):
         if not parts and jra_result:
             parts = soup.select("#contentsBody > h2 + div.grid")[:1]
         if not parts:
+            if urlsplit(url).hostname == location.hostname == "tospo-keiba.jp":
+                rec["missing_article_structure"] = missing_tospo_article_structure(soup)
             raise Unavailable("article_element_missing")
         main = parts[0]
         for part in parts:
