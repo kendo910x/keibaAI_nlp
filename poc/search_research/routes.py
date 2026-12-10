@@ -187,14 +187,29 @@ def browser_http_evidence(response, page):
         )
     except BrowserError:
         notice = ""
+        evidence["notice_state"] = "unavailable"
+    # Keep only fixed public statements, never arbitrary text from the error page.
+    folded = notice.casefold()
+    for phrase, label in (
+        ("automated access is not permitted", "automated_access_restricted"),
+        ("automated requests are not allowed", "automated_access_restricted"),
+        ("自動アクセスを制限しています", "automated_access_restricted"),
+        ("自動アクセスは禁止されています", "automated_access_restricted"),
+        ("アクセスが集中しています", "site_congestion"),
+    ):
+        if phrase in folded:
+            evidence.update(displayed_notice=label, matched_public_phrase=phrase)
+            break
     for label, pattern in (
         ("too_many_requests", r"too many requests|rate limit exceeded|リクエストが多すぎ"),
         ("login_required", r"(?:login|authentication) required|ログインが必要"),
         ("access_denied", r"access denied|\bforbidden\b|アクセスが拒否|アクセスを拒否"),
     ):
-        if re.search(pattern, notice, re.I):
+        if "displayed_notice" not in evidence and re.search(pattern, notice, re.I):
             evidence["displayed_notice"] = label
             break
+    if "displayed_notice" not in evidence and "notice_state" not in evidence:
+        evidence["notice_state"] = "unrecognized" if notice.strip() else "empty"
     if "reference_id" not in evidence:
         match = re.search(
             r"(?:\brequest id|\breference (?:id|number)|照会番号)\s*[:：#]\s*"

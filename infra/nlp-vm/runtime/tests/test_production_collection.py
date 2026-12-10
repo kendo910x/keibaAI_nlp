@@ -31,6 +31,179 @@ import research
 import routes
 
 
+@unittest.skipUnless(os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1", "requires isolated PostgreSQL")
+class HistoricalNewsRetryTests(unittest.TestCase):
+    def setUp(self):
+        import corpus
+        from profile_db import trial
+
+        self.assertTrue(trial())
+        self.db = self.enterContext(corpus.connect())
+        self.db.autocommit = True
+        # Independent worker sessions must see the same committed plans, waits and advisory locks.
+        schema = "retry_test_" + uuid4().hex
+        self.db.execute(f"CREATE SCHEMA {schema}")
+        self.addCleanup(self.db.execute, f"DROP SCHEMA {schema} CASCADE")
+        for table in ("plans", "work_items", "collection_control", "route_waits", "observations"):
+            self.db.execute(f"CREATE TABLE {schema}.{table} (LIKE collection.{table} INCLUDING ALL)")
+        self.db.execute(f"SET search_path={schema},pg_catalog")
+        self.db.execute("INSERT INTO collection_control(singleton) VALUES (true)")
+
+        open_trial_connection = corpus.connect
+        def connect():
+            c = open_trial_connection()
+            c.execute(f"SET search_path={schema},pg_catalog")
+            c.execute("SET statement_timeout='4s'")
+            c.commit()
+            return c
+
+        self.connect = connect
+        self.enterContext(patch.object(jobs, "connect", side_effect=connect))
+        self.enterContext(patch.object(corpus, "connect", side_effect=connect))
+        self.enterContext(patch.object(raw_pages, "connect", side_effect=connect))
+        folder = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(jobs, "ROOT", Path(folder)))
+        self.enterContext(patch.object(research, "ROOT", Path(folder)))
+        self.enterContext(patch.object(research, "SERVER", True))
+        self.enterContext(patch.object(jobs.time, "sleep", side_effect=AssertionError("unexpected wait in bounded run")))
+        self.race = dict(type="horse", source="net", name="前週のレース")
+        self.horse = dict(type="horse", source="net", horse_id="historical-id", name="過去名簿の馬")
+        other_horse = dict(self.horse, horse_id="second-id", name="次の名簿馬")
+        self.history = jobs.create("history", "historical roster", "operation",
+                                   [self.race, self.horse, other_horse], {"horse_search": "net"})
+        self.db.execute("UPDATE plans SET state='waiting' WHERE id=%s", (self.history,))
+
+    def hold(self, seconds):
+        self.db.execute("""INSERT INTO route_waits VALUES ('net-news-search', now()+%s*interval '1 second', 'net_search_refused')
+            ON CONFLICT(source) DO UPDATE SET retry_at=excluded.retry_at, reason=excluded.reason""", (seconds,))
+
+    def owner(self, connection, plan):
+        connection.execute("SELECT pg_advisory_lock(hashtextextended(%s,0))", (plan,))
+
+    def test_live_roster_gets_first_attempt_and_other_daily_sources_continue(self):
+        article = dict(type="selected_article", source="search", name="別媒体", title="記事", url="https://fixture.example/story")
+        daily = jobs.create("daily", "old daily search", "operation", [self.race, article], {})
+        self.hold(300)
+        calls = []
+
+        def execute(target, plan, **kwargs):
+            calls.append(target["name"])
+            if target.get("horse_id"):
+                self.assertEqual(jobs.run(daily, steps=1)["items"], {"queued": 1, "done": 1})
+            return {"route_status": "ok"}, []
+
+        with patch.object(jobs, "execute", side_effect=execute):
+            self.assertEqual(jobs.run(self.history, steps=1)["items"], {"queued": 3})
+            self.assertEqual(jobs.run(daily, steps=2)["items"], {"queued": 1, "done": 1})
+            self.assertEqual(calls, [article["name"]])
+            self.hold(-1)
+            with self.connect() as live_history:
+                self.owner(live_history, self.history)
+                self.assertEqual(jobs.run(daily, steps=1)["items"], {"queued": 1, "done": 1})
+            # Even a busy daily service doing unrelated work must not make the selected probe yield.
+            other = jobs.create("daily", "unrelated active daily worker", "operation", [], {})
+            self.db.execute("UPDATE plans SET state='running' WHERE id=%s", (other,))
+            with self.connect() as active_daily:
+                self.owner(active_daily, other)
+                self.assertEqual(jobs.run(self.history, steps=1)["items"], {"queued": 2, "done": 1})
+            self.assertEqual(calls, [article["name"], self.horse["name"]])
+            self.db.execute("UPDATE plans SET state='waiting' WHERE id=%s", (self.history,))
+            with self.connect() as live_history:
+                self.owner(live_history, self.history)
+                self.assertEqual(jobs.run(daily, steps=1)["items"], {"done": 2})
+            self.assertEqual(calls[-1], self.race["name"])
+
+    def test_refused_roster_attempt_preserves_the_server_wait(self):
+        daily = jobs.create("daily", "old race", "operation", [self.race], {})
+        self.hold(-1)
+        with patch.object(jobs.raw_pages, "page_step",
+                          return_value=({"route_status": "http_403", "retry_after": "90000"}, [])) as request:
+            self.assertEqual(jobs.run(self.history, steps=1)["items"], {"queued": 3})
+            self.assertEqual(jobs.run(daily, steps=1)["items"], {"queued": 1})
+            self.assertEqual(jobs.run(self.history, steps=1)["items"], {"queued": 3})
+            request.assert_called_once()
+            self.assertEqual(request.call_args.args[0]["horse_id"], self.horse["horse_id"])
+        hold = self.db.execute("""SELECT reason,retry_at>now()+interval '89995 seconds' AS respected
+                        FROM route_waits WHERE source='net-news-search'""").fetchone()
+        self.assertEqual(hold, {"reason": "net_search_refused", "respected": True})
+
+    def test_unavailable_roster_allows_one_daily_attempt(self):
+        for why in ("no live worker", "history paused", "no ready horse"):
+            with self.subTest(why=why), self.connect() as peer:
+                self.hold(-1)
+                self.db.execute("UPDATE collection_control SET history_paused=%s", (why == "history paused",))
+                if why != "no live worker":
+                    self.owner(peer, self.history)
+                if why == "no ready horse":
+                    self.db.execute("UPDATE work_items SET ready_at=now()+interval '1 hour' WHERE plan_id=%s", (self.history,))
+                daily = jobs.create("daily", "first daily", "operation", [self.race], {})
+                rival = jobs.create("daily", "concurrent daily", "operation", [self.race], {})
+                def execute(target, plan, **kwargs):
+                    if str(plan["id"]) == daily:
+                        self.assertEqual(jobs.run(rival, steps=1)["items"], {"queued": 1})
+                    return {"route_status": "ok"}, []
+                with patch.object(jobs, "execute", side_effect=execute) as request:
+                    self.assertEqual(jobs.run(daily, steps=1)["items"], {"done": 1})
+                    request.assert_called_once()
+                    self.assertEqual(jobs.run(rival, steps=1)["items"], {"done": 1})
+
+    def test_worker_loss_before_a_response_keeps_the_shared_wait(self):
+        daily = jobs.create("daily", "daily competitor", "operation", [self.race], {})
+        self.hold(-1)
+        browser = Mock(is_open=False)
+        browser.read.side_effect = SystemExit("worker lost during request")
+        with self.assertRaises(SystemExit):
+            jobs.run(self.history, steps=1, news_session=browser)
+        wait = self.db.execute("""SELECT retry_at>now() AS active FROM route_waits WHERE source='net-news-search'""").fetchone()
+        self.assertTrue(wait["active"])
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM observations").fetchone()["n"], 0)
+        jobs.run(self.history, steps=1, news_session=browser)
+        jobs.run(daily, steps=1, news_session=browser)
+        browser.read.assert_called_once()
+        self.db.execute("UPDATE route_waits SET retry_at=now()-interval '1 second' WHERE source='net-news-search'")
+        browser.read.side_effect = lambda start, url, selector, evidence: (url, BeautifulSoup("<main></main>", "html.parser"))
+        self.assertEqual(jobs.run(self.history, steps=1, news_session=browser)["items"], {"done": 1, "queued": 2})
+        self.assertEqual(browser.read.call_count, 2)
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM observations").fetchone()["n"], 1)
+
+    def crash_after_recording_refusal(self):
+        self.hold(-1)
+        browser = Mock(is_open=False)
+        browser.read.side_effect = routes.Unavailable("http_403", "90000")
+        with patch.object(raw_pages, "listing_work", side_effect=SystemExit("worker lost after recording")):
+            with self.assertRaises(SystemExit):
+                jobs.run(self.history, steps=1, news_session=browser)
+        row = self.db.execute("SELECT id,data FROM observations WHERE family='listings'").fetchone()
+        self.assertEqual(row["data"], research.read("listings", row["id"]))
+        self.assertEqual((row["data"]["subject"], row["data"]["status"]), (self.horse["name"], "http_403"))
+        self.assertTrue(row["data"]["news_recheck"])
+        self.db.execute("UPDATE route_waits SET retry_at=now()-interval '1 second' WHERE source='net-news-search'")
+        return browser, row["id"]
+
+    def test_worker_loss_after_observation_replays_the_saved_refusal(self):
+        daily = jobs.create("daily", "daily competitor", "operation", [self.race], {})
+        browser, observation_id = self.crash_after_recording_refusal()
+        jobs.run(self.history, steps=1, news_session=browser)
+        jobs.run(daily, steps=1, news_session=browser)
+        browser.read.assert_called_once()
+        work = self.db.execute("""SELECT state,result FROM work_items WHERE plan_id=%s AND target->>'horse_id'=%s""",
+                               (self.history, self.horse["horse_id"])).fetchone()
+        self.assertEqual((work["state"], work["result"]["observations"]), ("queued", [observation_id]))
+        self.assertEqual(work["result"]["route_status"], "http_403")
+        self.assertTrue(self.db.execute("""SELECT retry_at>now()+interval '24 hours' AS respected
+                    FROM route_waits WHERE source='net-news-search' AND reason='net_search_refused'""").fetchone()["respected"])
+
+    def test_daily_respects_a_recorded_refusal_even_if_the_history_worker_has_not_resumed(self):
+        daily = jobs.create("daily", "first worker back", "operation", [self.race], {})
+        browser, _ = self.crash_after_recording_refusal()
+        self.assertEqual(jobs.run(daily, steps=1, news_session=browser)["items"], {"queued": 1})
+        browser.read.assert_called_once()
+        self.assertEqual(self.db.execute("SELECT count(*) n FROM observations").fetchone()["n"], 1)
+        hold = self.db.execute("""SELECT retry_at>now()+interval '24 hours' AS respected
+                        FROM route_waits WHERE source='net-news-search'""").fetchone()
+        self.assertTrue(hold["respected"])
+
+
 class RawRouteTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1", "requires isolated PostgreSQL")
     def test_hochi_preview_and_old_single_paragraph_capture(self):
@@ -276,6 +449,7 @@ class RawRouteTests(unittest.TestCase):
                 self.assertNotIn("fixture-replacement", json.dumps(saved))
                 self.assertEqual(saved["http_evidence"], {"status": 403 if path == "/denied" else 200,
                                  "cookie_sent": expected[path] is not None,
+                                 **({"notice_state": "unrecognized"} if path == "/denied" else {}),
                                  "session_reused": path not in ("/set", "/history-one")})
 
     @unittest.skipUnless(os.environ.get("KEIBA_BROWSER_EXECUTABLE"), "requires Chromium and Playwright")
@@ -366,7 +540,24 @@ class RawRouteTests(unittest.TestCase):
         response.request.header_value.side_effect = Error("closed")
         page = Mock()
         page.locator.return_value.evaluate.side_effect = Error("detached")
-        self.assertEqual(routes.browser_http_evidence(response, page), dict(status=403, cookie_sent=None))
+        self.assertEqual(routes.browser_http_evidence(response, page),
+                         dict(status=403, cookie_sent=None, notice_state="unavailable"))
+
+    def test_error_page_only_retains_public_reason_phrase(self):
+        response = Mock(status=403, headers={})
+        response.request.header_value.return_value = None
+        page = Mock()
+        for text, expected in (
+            ("Forbidden\n自動アクセスを制限しています\nprivate-fixture",
+             {"displayed_notice": "automated_access_restricted", "matched_public_phrase": "自動アクセスを制限しています"}),
+            ("アクセスが集中しています", {"displayed_notice": "site_congestion", "matched_public_phrase": "アクセスが集中しています"}),
+            ("Forbidden", {"displayed_notice": "access_denied"}),
+            ("private-fixture", {"notice_state": "unrecognized"}), (" ", {"notice_state": "empty"}),
+        ):
+            with self.subTest(text=text):
+                page.locator.return_value.evaluate.return_value = text
+                self.assertEqual(routes.browser_http_evidence(response, page),
+                                 {"status": 403, "cookie_sent": False, **expected})
 
     def test_article_transport_scope(self):
         self.assertTrue(routes.article_endpoint_error(httpx.ReadTimeout("timed out")))

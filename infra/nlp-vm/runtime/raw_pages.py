@@ -134,6 +134,8 @@ def page_step(target, plan, *, news_session=None):
         candidates=[],
         navigation=[],
     )
+    if target.get("news_recheck"):
+        data["news_recheck"] = target["news_recheck"]
     http_evidence = {}
     try:
         if source == "net" and news_session is not None:
@@ -287,6 +289,7 @@ def _news_article_candidate(hit):
 def saved_history_pages(c, plan_id):
     """Offer exact, successful continuation pages to the worker during this search hold."""
     pending_sql = """SELECT * FROM work_items WHERE plan_id=%s AND state IN ('queued','working')
+        AND NOT (state='working' AND coalesce(result ? 'news_recheck',false))
         AND target->>'type'='page' AND target->>'source'='net' AND target ? 'horse_id'
         AND (ready_at IS NULL OR ready_at<=now()) ORDER BY position"""
     catalog_sql = """SELECT o.id,o.data FROM observations o JOIN plans p ON p.id::text=o.data->>'plan'

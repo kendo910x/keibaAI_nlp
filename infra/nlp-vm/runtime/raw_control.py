@@ -31,6 +31,24 @@ def has_worker(c, ident):
     ).fetchone()["active"]
 
 
+def news_retry_owner(c):
+    """A live, permitted roster gets the first news search after a refusal expires."""
+    due = c.execute("""SELECT 1 FROM route_waits WHERE source='net-news-search' AND retry_at<=now()
+        AND (reason='net_search_refused' OR reason LIKE 'net_search_recheck/%')
+        AND NOT EXISTS (SELECT FROM route_waits WHERE source='*' AND retry_at>now())""").fetchone()
+    if not due:
+        return None
+    rows = c.execute("""SELECT p.id,head.position FROM plans p CROSS JOIN collection_control ctl
+        CROSS JOIN LATERAL (SELECT w.position FROM work_items w WHERE w.plan_id=p.id
+            AND w.state IN ('queued','working') AND (w.ready_at IS NULL OR w.ready_at<=now())
+            AND w.target->>'source'='net' AND w.target->>'type'='horse'
+            AND w.target->>'horse_id'<>'' ORDER BY w.position LIMIT 1) head
+        WHERE p.scope='operation' AND p.kind='history' AND p.input->>'horse_search'='net'
+        AND p.state IN ('queued','waiting','running') AND NOT p.stop_requested
+        AND NOT ctl.all_paused AND NOT ctl.history_paused ORDER BY p.created_at,p.id""").fetchall()
+    return next(((str(r["id"]), r["position"]) for r in rows if has_worker(c, r["id"])), None)
+
+
 def worker_state(c, plan):
     state = plan["state"]
     if state not in ("running", "waiting"):
@@ -41,6 +59,9 @@ def worker_state(c, plan):
         return state
     daily = c.execute("SELECT id FROM plans WHERE kind='daily' AND state='running' AND NOT stop_requested").fetchall()
     if any(has_worker(c, d["id"]) for d in daily):
+        owner = news_retry_owner(c)
+        if owner and owner[0] == str(plan["id"]):
+            return state
         yielding = c.execute(
             f"""SELECT NOT EXISTS(SELECT FROM work_items WHERE plan_id=%s AND state='working')
                 AND EXISTS(SELECT FROM work_items w WHERE plan_id=%s AND state='queued'

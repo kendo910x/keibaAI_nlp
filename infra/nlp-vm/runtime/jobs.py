@@ -1,7 +1,7 @@
 """Finite plans and durable cursors. The caller chooses the plan; there is no automatic start."""
 
 import argparse
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import asyncio
 import fcntl
 import gzip
@@ -555,11 +555,74 @@ def retry_failed(ident):
     )
 
 
+def record_source_wait(c, ident, pos, result, more, state):
+    from routes import retry_seconds
+    deferred = result.get("deferred") or result.get("route_status")
+    seconds = retry_seconds(result.get("retry_after"), 300 if result.get("service_failure") else 90)
+    if deferred in ("net_search_refused", "article_refused"):
+        seconds = max(seconds, 86400)
+    c.execute(
+        f"""INSERT INTO route_waits (source,retry_at,reason)
+            SELECT CASE WHEN %s THEN '*' ELSE {raw_control.WAIT_SOURCE_SQL} END,
+                now()+%s*interval '1 second',%s
+            FROM work_items w WHERE w.plan_id=%s AND w.position=%s
+            ON CONFLICT(source) DO UPDATE SET
+                retry_at=greatest(route_waits.retry_at,excluded.retry_at),reason=excluded.reason""",
+        (bool(result.get("service_failure")), seconds, result.get("error") or deferred, ident, pos))
+    if not more and deferred != "article_refused":
+        c.execute("UPDATE work_items SET ready_at=now()+%s*interval '1 second' WHERE plan_id=%s AND position=%s",
+                  (seconds, ident, pos))
+        return "queued"
+    return "done" if not result.get("failed") else state
+
+
+def close_news_recheck(c, marker):
+    c.execute("""UPDATE route_waits SET reason='net_search_recheck_complete',retry_at=now()
+                 WHERE source='net-news-search' AND reason=%s""", (marker,))
+
+
+def recover_news_recheck(c, marker):
+    """Finish a recorded attempt if its worker died between saving the listing and committing the work."""
+    _, plan_id, position, _ = marker.split("/")
+    work = c.execute("""SELECT target FROM work_items WHERE plan_id=%s AND position=%s
+        AND state='working' AND result->>'news_recheck'=%s""", (plan_id, int(position), marker)).fetchone()
+    if not work:
+        return False
+    plan = c.execute("SELECT * FROM plans WHERE id=%s", (plan_id,)).fetchone()
+    target = work["target"]
+    start, _ = raw_pages.entry(target)
+    saved = c.execute("""SELECT id,data FROM observations WHERE family='listings'
+        AND data->>'plan'=%s AND data->>'url'=%s AND data->>'subject'=%s
+        AND data->>'news_recheck'=%s ORDER BY data->>'observed_at' DESC LIMIT 1""",
+        (plan_id, target.get("url", start), target["name"], marker)).fetchone()
+    if not saved:
+        return False
+    data = saved["data"]
+    if read("listings", saved["id"]) != data:
+        raise ValueError("Saved news recheck file does not match its database observation")
+    result, more = raw_pages.listing_work(target, plan, data, start)
+    result["recovered_news_recheck"] = marker
+    route = result["route_status"]
+    state = "done" if route in ("ok", "no_matching_links") else "failed"
+    if state == "failed":
+        result["failed"] = 1
+    if route in ("http_401", "http_403"):
+        result["deferred"] = "net_search_refused"
+    close_news_recheck(c, marker)
+    if result.get("deferred") or result.get("service_failure") or route in ("http_429", "http_503", "cooldown"):
+        state = record_source_wait(c, plan_id, int(position), result, more, state)
+    add_targets(c, plan, more)
+    c.execute("UPDATE work_items SET state=%s,result=%s,updated_at=now() WHERE plan_id=%s AND position=%s",
+              (state, Jsonb(result), plan_id, int(position)))
+    c.execute("UPDATE plans SET updated_at=now() WHERE id=%s", (plan_id,))
+    return True
+
+
 def run(ident, steps=None, respect_stop=False, *, news_session=None):
     if steps is not None and steps < 1:
         raise ValueError("steps must be positive")
     session_scope = closing(ListingBrowserSession()) if news_session is None else nullcontext(news_session)
-    with connect() as c, session_scope as browser:
+    with connect() as c, session_scope as browser, ExitStack() as news_lock:
         c.autocommit = True
         if not c.execute(
             "SELECT pg_try_advisory_lock(hashtextextended(%s,0)) acquired",
@@ -588,6 +651,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
         last_archive_wait = None
         archived_pages = iter(())
         while True:
+            news_lock.close()
             stop = c.execute(
                 "SELECT stop_requested FROM plans WHERE id=%s", (ident,)
             ).fetchone()["stop_requested"]
@@ -600,6 +664,8 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                 priority = """(SELECT count(*) FROM work_items done WHERE done.plan_id=w.plan_id
                     AND done.state IN ('done','failed','partial') AND done.target->>'origin'=w.target->>'origin'), position"""
             saved_page = None
+            retry_owner = None
+            marker = None
             if collecting:
                 # A refusal recorded by the other worker also ends this worker's idle news session.
                 if browser.is_open and c.execute(
@@ -609,6 +675,9 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                 eligible = f"""SELECT * FROM work_items w WHERE plan_id=%s AND state IN ('queued','working')
                     AND (ready_at IS NULL OR ready_at<=now()) AND NOT EXISTS
                     (SELECT FROM route_waits h WHERE h.source IN ('*',{raw_control.WAIT_SOURCE_SQL}) AND h.retry_at>now())"""
+                retry_owner = raw_control.news_retry_owner(c)
+                if retry_owner and retry_owner[0] != str(ident):
+                    eligible += " AND NOT (coalesce(target->>'source','')='net' AND target->>'type' IN ('horse','page'))"
                 # Spend most turns consuming already discovered pages, while regularly starting roster seeds.
                 lane = " AND (target ? 'queue_key')" if n % 5 else ""
                 if p["scope"] == "operation":
@@ -621,6 +690,8 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                 if p["kind"] == "history" and p["input"].get("horse_search") == "net":
                     lane = (" AND target->>'type'='horse' AND target ? 'horse_id'" if n % 5 != 4
                             else " AND target->>'type' IN ('listing','page','selected_article')")
+                if retry_owner and retry_owner[0] == str(ident):
+                    lane = f" AND position={int(retry_owner[1])}"
                 item = c.execute(eligible + lane + " ORDER BY position LIMIT 1",(ident,)).fetchone()
                 if not item and lane:
                     item = c.execute(eligible+" ORDER BY position LIMIT 1",(ident,)).fetchone()
@@ -678,7 +749,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                 )
                 break
             if (
-                saved_page is None and p["kind"] in ("history", "interpret")
+                saved_page is None and retry_owner != (str(ident), item["position"]) and p["kind"] in ("history", "interpret")
                 and p["scope"] != "finite"
                 and c.execute(
                     """SELECT 1 FROM plans d WHERE kind='daily' AND state='running' AND NOT stop_requested AND EXISTS
@@ -688,10 +759,44 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                 time.sleep(3)
                 continue
             pos = item["position"]
-            c.execute(
-                "UPDATE work_items SET state='working',updated_at=now() WHERE plan_id=%s AND position=%s",
-                (ident, pos),
-            )
+            target = item["target"]
+            if collecting and saved_page is None and target.get("source") == "net" and target["type"] in ("horse", "page"):
+                # Hold one connection-scoped lock through result publication. A lost connection releases it.
+                if not c.execute("SELECT pg_try_advisory_lock(hashtextextended('collection/net-news-search',0)) acquired").fetchone()["acquired"]:
+                    if steps is not None:
+                        c.execute("UPDATE plans SET state='waiting' WHERE id=%s", (ident,))
+                        break
+                    time.sleep(1)
+                    continue
+                news_lock.callback(c.execute, "SELECT pg_advisory_unlock(hashtextextended('collection/net-news-search',0))")
+                with c.transaction():
+                    if c.execute("SELECT 1 FROM route_waits WHERE source IN ('*','net-news-search') AND retry_at>now() LIMIT 1").fetchone():
+                        continue
+                    previous = c.execute("""SELECT reason FROM route_waits WHERE source='net-news-search'
+                        AND (reason='net_search_refused' OR reason LIKE 'net_search_recheck/%') FOR UPDATE""").fetchone()
+                    if previous:
+                        current = c.execute("SELECT stop_requested FROM plans WHERE id=%s", (ident,)).fetchone()
+                        if not raw_control.allowed(c, p["kind"], current):
+                            continue
+                        if previous["reason"].startswith("net_search_recheck/") and recover_news_recheck(c, previous["reason"]):
+                            n += 1
+                            continue
+                        owner = raw_control.news_retry_owner(c)
+                        if owner and owner != (str(ident), pos):
+                            continue
+                        # A crash with unknown delivery leaves a bounded, visible guard, never a new refusal day.
+                        marker = f"net_search_recheck/{ident}/{pos}/{uuid.uuid4().hex}"
+                        c.execute("""UPDATE route_waits SET reason=%s,retry_at=clock_timestamp()+interval '90 seconds'
+                            WHERE source='net-news-search'""", (marker,))
+                        c.execute("""UPDATE work_items SET state='working',updated_at=now(),
+                            result=coalesce(result,'{}'::jsonb)||jsonb_build_object('news_recheck',%s::text)
+                            WHERE plan_id=%s AND position=%s""", (marker, ident, pos))
+                        target = dict(target, news_recheck=marker)
+            if not marker:
+                c.execute(
+                    "UPDATE work_items SET state='working',updated_at=now() WHERE plan_id=%s AND position=%s",
+                    (ident, pos),
+                )
             c.execute("UPDATE plans SET state='running',updated_at=now() WHERE id=%s", (ident,))
             try:
                 if collecting and shutil.disk_usage(ROOT).free < 512 * 1024**2:
@@ -701,7 +806,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                     if saved_page is not None:
                         result, more = raw_pages.reuse_history_page(item["target"], p, saved_page)
                     else:
-                        result, more = execute(item["target"], p, recover_orphan=fixed and interrupted,
+                        result, more = execute(target, p, recover_orphan=fixed and interrupted,
                                                news_session=browser)
                 bad = result.get("route_status") not in (
                     "ok",
@@ -738,6 +843,9 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                 if pause:
                     state = "queued" if len(attempts) < 2 else "failed"
             with c.transaction():
+                if marker:
+                    close_news_recheck(c, marker)
+                    result["news_recheck"] = marker
                 if collecting and result.get("stopped_before_batch"):
                     state = "queued"
                 deferred = result.get("deferred") or result.get("route_status")
@@ -759,24 +867,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                     c.execute("UPDATE work_items SET ready_at=now()+%s*interval '1 second' WHERE plan_id=%s AND position=%s",
                               (seconds, ident, pos))
                 elif collecting and (result.get("service_failure") or deferred in ("http_429","http_503","cooldown","net_search_refused","article_refused")):
-                    from routes import retry_seconds
-                    seconds = retry_seconds(result.get("retry_after"),300 if result.get("service_failure") else 90)
-                    if deferred in ("net_search_refused", "article_refused"):
-                        seconds = max(seconds, 86400)
-                    c.execute(
-                        f"""INSERT INTO route_waits (source,retry_at,reason)
-                        SELECT CASE WHEN %s THEN '*' ELSE {raw_control.WAIT_SOURCE_SQL} END,
-                            now()+%s*interval '1 second',%s
-                        FROM work_items w WHERE w.plan_id=%s AND w.position=%s
-                        ON CONFLICT(source) DO UPDATE SET
-                            retry_at=greatest(route_waits.retry_at,excluded.retry_at),reason=excluded.reason""",
-                        (bool(result.get("service_failure")),seconds,result.get("error") or deferred,ident,pos),
-                    )
-                    if not more and deferred != "article_refused":
-                        state = "queued"
-                        c.execute("UPDATE work_items SET ready_at=now()+%s*interval '1 second' WHERE plan_id=%s AND position=%s",(seconds,ident,pos))
-                    elif not result.get("failed"):
-                        state = "done"
+                    state = record_source_wait(c, ident, pos, result, more, state)
                 add_targets(c, p, more)
                 target = item["target"]
                 if state == "done" and target.get("source") == "yahoo" and target["type"] in ("horse","horse_web"):
