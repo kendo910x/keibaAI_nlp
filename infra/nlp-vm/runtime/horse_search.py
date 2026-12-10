@@ -56,6 +56,22 @@ def publisher(url):
     return "netkeiba.com" if host.endswith(".netkeiba.com") else host
 
 
+def search_results_page(url):
+    """Recognize index pages that can contain both a racing headline and an article element."""
+    try:
+        parsed = urlsplit(url)
+        host, path = parsed.hostname, parsed.path.rstrip("/")
+    except ValueError:
+        return False
+    if host == "blogtag.ameba.jp":
+        return re.fullmatch(r"/news/[^/]+", path) is not None
+    return (host, path) in {
+        ("search.yahoo.co.jp", "/image/search"),
+        ("search.yahoo.co.jp", "/realtime/search"),
+        ("auctions.yahoo.co.jp", "/search/search"),
+    }
+
+
 def article_candidate(result):
     url, title = result["url"], result["title"]
     try:
@@ -64,6 +80,8 @@ def article_candidate(result):
             return False
         host, path = publisher(url), parsed.path.lower()
     except ValueError:
+        return False
+    if search_results_page(url):
         return False
     if re.search(r"(?:^|\.)(?:youtube\.com|youtu\.be|x\.com|instagram\.com|tiktok\.com)$", host):
         return False

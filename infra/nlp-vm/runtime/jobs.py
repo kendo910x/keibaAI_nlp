@@ -319,6 +319,8 @@ def execute(target, p, *, recover_orphan=False, news_session=None):
             target, target.get("source", "net"), target.get("limit", 4)
         )
     elif typ == "selected_article":
+        if target.get("source") == "search" and horse_search.search_results_page(target["url"]):
+            return {"route_status": "no_matching_links", "skipped": "search_results_page"}, []
         try:
             hit = capture_url(target["name"], target["url"], target["title"],
                               revisit=target.get("revisit", False), listing_id=target.get("listing_id"))

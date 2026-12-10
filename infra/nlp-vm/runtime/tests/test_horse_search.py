@@ -29,6 +29,37 @@ class ArticleSearchTests(unittest.TestCase):
         with patch.object(horse_search, "recorded_search", AsyncMock(return_value=returned)):
             return asyncio.run(horse_search.step(target, {"id": "plan"}))
 
+    def test_search_result_pages_do_not_become_articles(self):
+        indexes = [
+            "https://search.yahoo.co.jp/image/search?p=horse",
+            "https://auctions.yahoo.co.jp/search/search/?p=horse",
+            "https://blogtag.ameba.jp/news/keiba",
+            "https://search.yahoo.co.jp/realtime/search?p=horse",
+        ]
+        articles = [
+            "https://search.yahoo.co.jp/realtime/search/matome/123",
+            "https://news.yahoo.co.jp/articles/abc",
+            "https://ameblo.jp/sample/entry-123.html",
+        ]
+        rows = [dict(url=url, title="調教後の騎手インタビュー") for url in indexes + articles]
+        result, follow = self.run_step(rows)
+        self.assertEqual(result["candidate_count"], len(articles))
+        self.assertEqual([t["url"] for t in follow if t["type"] == "selected_article"], articles)
+        self.assertEqual([t["rank"] for t in follow if t["type"] == "selected_article"], [5, 6, 7])
+
+    def test_previously_queued_search_result_page_finishes_without_fetch(self):
+        target = dict(type="selected_article", source="search", name="架空馬", title="騎手の談話",
+                      url="https://search.yahoo.co.jp/realtime/search?p=horse",
+                      search_id="original-search", queue_key="web-article/existing")
+        plan = dict(kind="daily", scope="operation")
+        with patch.object(jobs, "capture_url", return_value={"status": "ok", "known": True}) as fetch:
+            result, follow = jobs.execute(target, plan)
+            self.assertEqual((result["route_status"], result.get("skipped"), follow),
+                             ("no_matching_links", "search_results_page", []))
+            fetch.assert_not_called()
+            jobs.execute(dict(target, url="https://search.yahoo.co.jp/realtime/search/matome/123"), plan)
+            fetch.assert_called_once()
+
     def test_article_links_keep_publishers_and_skip_profiles_and_duplicate_url(self):
         rows = [dict(url=url,title=title) for url,title in [
             ("https://db.netkeiba.com/horse/42/", "架空馬 | 競走馬データ"),
