@@ -164,6 +164,12 @@ def page_step(target, plan, *, news_session=None):
                 "browser_no_response",
             ),
         )
+    location = http_evidence.pop("_denial_label_location", None)
+    if (source == "net" and data["status"] == "no_matching_links" and http_evidence.get("status") == 200
+            and location in ("title", "heading", "body")):
+        data.pop("final_url")
+        data["status"] = "access_denied_page"
+        http_evidence.update(displayed_notice="access_denied", notice_location=location)
     if http_evidence:
         data["http_evidence"] = http_evidence
     data["id"] = save("listings", data)["id"]

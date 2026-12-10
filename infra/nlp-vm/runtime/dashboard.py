@@ -59,6 +59,7 @@ ST = {
     "book": "競馬ブック",
     "hochi": "馬トク報知",
     "no_matching_links": "該当リンクなし",
+    "access_denied_page": "検索結果にアクセス拒否を表示（HTTP 200）",
     "metadata_only": "リンクのみ",
     "interpretation_failed": "解釈失敗",
     "article_element_missing": "本文欄未確認",

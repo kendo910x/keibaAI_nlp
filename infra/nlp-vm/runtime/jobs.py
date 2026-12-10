@@ -30,6 +30,7 @@ JST = ZoneInfo("Asia/Tokyo")
 TERMINAL = ("done", "partial", "failed")
 ARTICLE_FIRST_RETRY = 3600
 ARTICLE_REPEAT_RETRY = 86400
+NEWS_REFUSALS = {"http_401", "http_403", "access_denied_page"}
 
 
 def create(kind, label, scope, targets, definition, owner="cli", ident=None):
@@ -311,7 +312,7 @@ def execute(target, p, *, recover_orphan=False, news_session=None):
         return asyncio.run(horse_search.step(target, p))
     if production and typ in ("horse","media","page"):
         result, more = raw_pages.page_step(target, p, news_session=news_session)
-        if target.get("source") == "net" and result["route_status"] in ("http_401", "http_403"):
+        if target.get("source") == "net" and result["route_status"] in NEWS_REFUSALS:
             result["deferred"] = "net_search_refused"
         return result, more
     if typ == "horse":
@@ -606,7 +607,7 @@ def recover_news_recheck(c, marker):
     state = "done" if route in ("ok", "no_matching_links") else "failed"
     if state == "failed":
         result["failed"] = 1
-    if route in ("http_401", "http_403"):
+    if route in NEWS_REFUSALS:
         result["deferred"] = "net_search_refused"
     close_news_recheck(c, marker)
     if result.get("deferred") or result.get("service_failure") or route in ("http_429", "http_503", "cooldown"):
@@ -887,6 +888,8 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                         "UPDATE plans SET state='paused',stop_requested=true,error=%s WHERE id=%s",
                         (result["error"], ident),
                     )
+            if result.get("route_status") == "access_denied_page" and browser.is_open:
+                browser.close()
             if pause:
                 break
             n += 1

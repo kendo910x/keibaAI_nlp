@@ -203,8 +203,90 @@ class HistoricalNewsRetryTests(unittest.TestCase):
                         FROM route_waits WHERE source='net-news-search'""").fetchone()
         self.assertTrue(hold["respected"])
 
+    def test_successful_transport_with_a_denial_notice_closes_session_and_keeps_roster_pending(self):
+        self.hold(-1)
+        browser = Mock(is_open=True)
+        browser.close.side_effect = lambda: setattr(browser, "is_open", False)
+        def denial(start, url, selector, evidence):
+            evidence.update(status=200, session_reused=True, _denial_label_location="heading")
+            return url, BeautifulSoup("<h1>403 Forbidden</h1><p>private marker</p>", "html.parser")
+        browser.read.side_effect = denial
+        self.assertEqual(jobs.run(self.history, steps=1, news_session=browser)["items"], {"queued": 3})
+        browser.read.assert_called_once()
+        browser.close.assert_called_once()
+        row = self.db.execute("SELECT id,data FROM observations").fetchone()
+        self.assertEqual(row["data"], research.read("listings", row["id"]))
+        self.assertEqual(row["data"]["status"], "access_denied_page")
+        self.assertEqual(row["data"]["http_evidence"]["status"], 200)
+        self.assertNotIn("private marker", json.dumps(row["data"]))
+        wait = self.db.execute("""SELECT reason,retry_at>now()+interval '23 hours 59 minutes' AS active
+                                  FROM route_waits WHERE source='net-news-search'""").fetchone()
+        self.assertEqual(wait, {"reason": "net_search_refused", "active": True})
+
+    def test_restart_recovers_denial_page_with_http_200_without_another_search(self):
+        self.hold(-1)
+        daily = jobs.create("daily", "first worker back", "operation", [self.race], {})
+        browser = Mock(is_open=False)
+        def denial(start, url, selector, evidence):
+            evidence.update(status=200, _denial_label_location="body")
+            return url, BeautifulSoup("<body>Access Denied</body>", "html.parser")
+        browser.read.side_effect = denial
+        with patch.object(raw_pages, "listing_work", side_effect=SystemExit("worker lost after saving")):
+            with self.assertRaises(SystemExit):
+                jobs.run(self.history, steps=1, news_session=browser)
+        self.db.execute("UPDATE route_waits SET retry_at=now()-interval '1 second' WHERE source='net-news-search'")
+        self.assertEqual(jobs.run(daily, steps=1, news_session=browser)["items"], {"queued": 1})
+        browser.read.assert_called_once()
+        row = self.db.execute("SELECT id,data FROM observations").fetchone()
+        self.assertEqual(row["data"], research.read("listings", row["id"]))
+        self.assertEqual((row["data"]["status"], row["data"]["http_evidence"]["status"]), ("access_denied_page", 200))
+        work = self.db.execute("""SELECT state,result FROM work_items WHERE plan_id=%s AND target->>'horse_id'=%s""",
+                               (self.history, self.horse["horse_id"])).fetchone()
+        self.assertEqual((work["state"], work["result"]["observations"]), ("queued", [row["id"]]))
+        self.assertEqual(work["result"]["deferred"], "net_search_refused")
+        self.assertTrue(self.db.execute("""SELECT retry_at>now()+interval '23 hours 59 minutes' AS held
+                           FROM route_waits WHERE source='net-news-search'""").fetchone()["held"])
+
 
 class RawRouteTests(unittest.TestCase):
+    def test_browser_reported_denial_labels_only_on_empty_news_search(self):
+        plan = dict(id="fixture", kind="history", scope="operation", input={})
+        target = dict(type="horse", source="net", name="fixture")
+        url, _ = raw_pages.entry(target)
+        for html, report, expected in (
+            ("<title>HTTP 403: Forbidden</title><p>private marker</p>", "title", "access_denied_page"),
+            ("<h1>Access Denied</h1><p>private marker</p>", "heading", "access_denied_page"),
+            ("<body>アクセスが拒否されました。</body>", "body", "access_denied_page"),
+            ("<p>該当するニュースはありません</p>", None, "no_matching_links"),
+            ("<h1 hidden>403 Forbidden</h1><p>0 results</p>", None, "no_matching_links"),
+            ("<title>Access Denied についての記事</title><p>403 Forbidden が表示された</p>", None, "no_matching_links"),
+            ("<h1>Forbidden</h1>", "unrecognized", "no_matching_links"),
+            ('<h1>Forbidden</h1><a class="story" href="/story">記事</a>', "heading", "ok"),
+            ('<h1>Forbidden</h1><a rel="next" href="?pid=news_search&amp;keyword=fixture&amp;page=2">次</a>', "heading", "ok"),
+        ):
+            with self.subTest(html=html):
+                def page(start, selector, http_evidence):
+                    http_evidence["status"] = 200
+                    if report:
+                        http_evidence["_denial_label_location"] = report
+                    return url, BeautifulSoup(html, "html.parser")
+                with (patch.object(raw_pages, "entry", return_value=(url, "a.story")),
+                      patch.object(raw_pages, "rendered_html", side_effect=page),
+                      patch.object(raw_pages, "save", return_value={"id": "fixture"}) as save):
+                    result, _ = jobs.execute(target, plan)
+                evidence = save.call_args.args[1]["http_evidence"]
+                location = report if expected == "access_denied_page" else None
+                self.assertEqual(result["route_status"], expected)
+                self.assertEqual(result.get("deferred"), "net_search_refused" if location else None)
+                self.assertEqual((evidence["status"], evidence.get("notice_location")), (200, location))
+                self.assertEqual("final_url" in save.call_args.args[1], location is None)
+                self.assertNotIn("_denial_label_location", evidence)
+                self.assertNotIn("private marker", json.dumps(save.call_args.args[1]))
+        with (patch.object(raw_pages, "get_html", return_value=(url, BeautifulSoup("<h1>Forbidden</h1>", "html.parser"))),
+              patch.object(raw_pages, "save", return_value={"id": "fixture"})):
+            other, _ = jobs.execute(dict(target, source="blog"), plan)
+            self.assertEqual(other["route_status"], "no_matching_links")
+
     @unittest.skipUnless(os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1", "requires isolated PostgreSQL")
     def test_hochi_preview_and_old_single_paragraph_capture(self):
         import corpus
@@ -449,8 +531,28 @@ class RawRouteTests(unittest.TestCase):
                 self.assertNotIn("fixture-replacement", json.dumps(saved))
                 self.assertEqual(saved["http_evidence"], {"status": 403 if path == "/denied" else 200,
                                  "cookie_sent": expected[path] is not None,
-                                 **({"notice_state": "unrecognized"} if path == "/denied" else {}),
+                                 **({"notice_state": "unrecognized", "redirected": False,
+                                     "final_same_origin": True} if path == "/denied" else {}),
                                  "session_reused": path not in ("/set", "/history-one")})
+
+    @unittest.skipUnless(os.environ.get("KEIBA_BROWSER_EXECUTABLE"), "requires Chromium and Playwright")
+    def test_explicit_denial_must_be_visible_in_the_rendered_page(self):
+        fixtures = (
+            ("<title>403 Forbidden</title>", "title"),
+            ("<h1>Access Denied</h1><p>Request refused.</p>", "heading"),
+            ("<main>403 Forbidden</main>", "body"),
+            ("<main><h1 hidden>403 Forbidden</h1><p>0件</p></main>", None),
+            ("<style>.off { display: none }</style><div class=off><h1>403 Forbidden</h1></div>", None),
+            ("<div style='opacity:0'><h1>403 Forbidden</h1></div>", None),
+            ("<article><h1>403 Forbidden</h1><p>HTTPの解説</p></article>", None),
+            ("<h1>検索結果</h1><p>該当する記事は0件です</p>", None),
+        )
+        with routes._listing_context() as context:
+            page = context.new_page()
+            for html, expected in fixtures:
+                with self.subTest(html=html):
+                    page.set_content(html)
+                    self.assertEqual(routes._visible_denial_location(page), expected)
 
     @unittest.skipUnless(os.environ.get("KEIBA_BROWSER_EXECUTABLE"), "requires Chromium and Playwright")
     def test_browser_listing_evidence_is_saved_without_session_secrets(self):
@@ -527,9 +629,11 @@ class RawRouteTests(unittest.TestCase):
         self.assertEqual(received, [("/plain", False), ("/denied", True), ("/ok", False)])
         self.assertEqual(records[0]["retry_after"], "90000")
         self.assertEqual(records[0]["http_evidence"], dict(status=403, cookie_sent=False,
+                         redirected=False, final_same_origin=True,
                          reference_source="x-request-id", reference_id="fixture-request-123",
                          displayed_notice="access_denied"))
         self.assertEqual(records[1]["http_evidence"], dict(status=403, cookie_sent=True,
+                         redirected=True, final_same_origin=True,
                          reference_source="error_page", reference_id=reference, displayed_notice="too_many_requests"))
         self.assertEqual(records[2]["http_evidence"], dict(status=200, cookie_sent=False))
 

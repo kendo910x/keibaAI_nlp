@@ -243,6 +243,28 @@ def _listing_context():
                 browser.close()
 
 
+def _visible_denial_location(page):
+    """Only classify a short standalone refusal shown by the rendered search page."""
+    return page.evaluate(r"""() => {
+        const label = /^(?:(?:(?:HTTP(?:\/\d+(?:\.\d+)?)?|Error)\s+)?403(?:\s*[-:：]?\s*(?:Forbidden|Access Denied))?|Forbidden|Access Denied|アクセス(?:が拒否されました|を拒否しました|拒否))[.。]?$/i;
+        const matches = text => text && text.length <= 100 && label.test(text.trim().replace(/\s+/g, " "));
+        const visible = el => el && !el.closest('[hidden], [aria-hidden="true"]')
+            && el.checkVisibility({opacityProperty: true, visibilityProperty: true});
+        if (matches(document.title)) return "title";
+        const heading = Array.from(document.querySelectorAll("h1")).find(el => !el.closest("article") && visible(el));
+        if (heading && matches(heading.innerText)) return "heading";
+        const body = document.body;
+        if (!visible(body) || !matches(body.innerText) || body.querySelector("article")) return null;
+        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+        const words = [];
+        while (walker.nextNode()) {
+            const node = walker.currentNode;
+            if (visible(node.parentElement)) words.push(node.textContent.trim());
+        }
+        return matches(words.filter(Boolean).join(" ")) ? "body" : null;
+    }""")
+
+
 def _render_listing(context, url, selector, http_evidence):
     from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
 
@@ -274,13 +296,21 @@ def _render_listing(context, url, selector, http_evidence):
             raise Unavailable("browser_no_response")
         if http_evidence is not None:
             http_evidence.update(browser_http_evidence(response, page))
+            if response.status in (401, 403):
+                # Describe where the refusal occurred without retaining any redirect URL or query.
+                http_evidence["redirected"] = response.request.redirected_from is not None
+                http_evidence["final_same_origin"] = _origin(response.url) == _origin(url)
         if response.status != 200:
             record_limit(page.url,response.status,response.headers.get("retry-after"))
             raise Unavailable(f"http_{response.status}", response.headers.get("retry-after"))
         try:
             page.locator(selector).first.wait_for(state="attached", timeout=8000)
         except BrowserTimeout:
-            pass
+            if http_evidence is not None:
+                with suppress(BrowserError):
+                    location = _visible_denial_location(page)
+                    if location:
+                        http_evidence["_denial_label_location"] = location
         final_url, html = page.url, page.content()
     finally:
         # The context is private to this serial reader. Close any popup as well as the listing.
