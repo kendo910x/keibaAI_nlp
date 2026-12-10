@@ -578,6 +578,8 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
         if not started.rowcount:
             return status(ident)
         n = 0
+        last_archive_wait = None
+        archived_pages = iter(())
         while True:
             stop = c.execute(
                 "SELECT stop_requested FROM plans WHERE id=%s", (ident,)
@@ -590,6 +592,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                 # Alternate source plans while both have pending versions, including late arrivals.
                 priority = """(SELECT count(*) FROM work_items done WHERE done.plan_id=w.plan_id
                     AND done.state IN ('done','failed','partial') AND done.target->>'origin'=w.target->>'origin'), position"""
+            saved_page = None
             if collecting:
                 # A refusal recorded by the other worker also ends this worker's idle news session.
                 if browser.is_open and c.execute(
@@ -624,6 +627,14 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                         other = "horse_web" if kind == "horse" else "horse"
                         preferred = c.execute(by_type, (ident, other)).fetchone()
                     item = preferred or item
+                if not item and p["kind"] == "history" and p["scope"] == "operation" and p["input"].get("horse_search") == "net":
+                    hold = c.execute("""SELECT retry_at FROM route_waits WHERE source='net-news-search'
+                        AND retry_at>now() AND NOT EXISTS (SELECT FROM route_waits WHERE source='*' AND retry_at>now())""").fetchone()
+                    if hold:
+                        if hold["retry_at"] != last_archive_wait:
+                            archived_pages = raw_pages.saved_history_pages(c, ident)
+                            last_archive_wait = hold["retry_at"]
+                        item, saved_page = next(archived_pages, (None, None))
             else:
                 item = c.execute("SELECT * FROM work_items w WHERE plan_id=%s AND state IN ('queued','working') ORDER BY "
                                  +priority+" LIMIT 1",(ident,)).fetchone()
@@ -660,7 +671,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                 )
                 break
             if (
-                p["kind"] in ("history", "interpret")
+                saved_page is None and p["kind"] in ("history", "interpret")
                 and p["scope"] != "finite"
                 and c.execute(
                     """SELECT 1 FROM plans d WHERE kind='daily' AND state='running' AND NOT stop_requested AND EXISTS
@@ -680,8 +691,11 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                     raise OSError("Insufficient disk space to save a collection unit")
                 with plan_actor(p):
                     interrupted = item["state"] == "working" or bool((item["result"] or {}).get("service_failure"))
-                    result, more = execute(item["target"], p, recover_orphan=fixed and interrupted,
-                                           news_session=browser)
+                    if saved_page is not None:
+                        result, more = raw_pages.reuse_history_page(item["target"], p, saved_page)
+                    else:
+                        result, more = execute(item["target"], p, recover_orphan=fixed and interrupted,
+                                               news_session=browser)
                 bad = result.get("route_status") not in (
                     "ok",
                     "partial",

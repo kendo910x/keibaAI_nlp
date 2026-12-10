@@ -5,9 +5,9 @@ from datetime import date, timedelta
 from urllib.parse import parse_qs, quote, urljoin, urlsplit
 
 import httpx
-from corpus import article_day, connect
+from corpus import article_day, connect, lookup
 from discovery import BLOG, MEDIA, NET
-from research import digest, now, save
+from research import digest, now, read, save
 from routes import Unavailable, get_html, rendered_html, url_key
 
 
@@ -164,10 +164,16 @@ def page_step(target, plan, *, news_session=None):
         )
     if http_evidence:
         data["http_evidence"] = http_evidence
-    saved = save("listings", data)
+    data["id"] = save("listings", data)["id"]
+    return listing_work(target, plan, data, start)
+
+
+def listing_work(target, plan, data, start):
+    source = target["source"]
+    channel = data["channel"]
     result = dict(
         route_status=data["status"],
-        observations=[saved["id"]],
+        observations=[data["id"]],
         candidate_count=len(data["candidates"]),
         retry_after=data.get("retry_after"),
         service_failure=data.get("common", False),
@@ -201,11 +207,11 @@ def page_step(target, plan, *, news_session=None):
             dict(
                 context,
                 type="listing",
-                listing_id=saved["id"],
+                listing_id=data["id"],
                 offset=0,
                 count=len(data["candidates"]),
                 limit=min(target.get("limit", 8), 16),
-                queue_key="slice/" + saved["id"] + "/0",
+                queue_key="slice/" + data["id"] + "/0",
             )
         )
     if not data["navigation"]:
@@ -214,7 +220,7 @@ def page_step(target, plan, *, news_session=None):
     if url_key(nav) == url_key(start) or target.get("overlap"):
         return result, follow
     overlap = False
-    if data["day"] and data["candidates"]:
+    if plan["kind"] == "daily" and data["day"] and data["candidates"]:
         dates = [
             navigation_day(
                 hit["date_label"] or hit["url"], date.fromisoformat(data["day"])
@@ -246,4 +252,101 @@ def page_step(target, plan, *, news_session=None):
             queue_key="page/" + digest(group + "/" + url_key(nav)),
         )
     )
+    return result, follow
+
+
+def _news_page_number(url, name):
+    if not isinstance(url, str):
+        return 0
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return 0
+    query = parse_qs(parts.query, keep_blank_values=True)
+    pages = query.pop("page", [])
+    if ((parts.scheme, parts.netloc, parts.path) == ("https", "news.netkeiba.com", "/")
+            and query == {"pid": ["news_search"], "keyword": [name]} and len(pages) == 1
+            and re.fullmatch(r"[1-9][0-9]{0,8}", pages[0])):
+        return int(pages[0])
+    return 0
+
+
+def _news_article_candidate(hit):
+    if not isinstance(hit, dict) or not isinstance(hit.get("url"), str) or not isinstance(hit.get("title"), str):
+        return False
+    try:
+        parts = urlsplit(hit["url"])
+    except ValueError:
+        return False
+    query = parse_qs(parts.query)
+    numbers = query.get("no", [])
+    return ((parts.scheme, parts.netloc, parts.path) == ("https", "news.netkeiba.com", "/")
+            and query.get("pid") == ["news_view"] and len(numbers) == 1 and numbers[0].isascii() and numbers[0].isdigit())
+
+
+def saved_history_pages(c, plan_id):
+    """Offer exact, successful continuation pages to the worker during this search hold."""
+    pending_sql = """SELECT * FROM work_items WHERE plan_id=%s AND state IN ('queued','working')
+        AND target->>'type'='page' AND target->>'source'='net' AND target ? 'horse_id'
+        AND (ready_at IS NULL OR ready_at<=now()) ORDER BY position"""
+    catalog_sql = """SELECT o.id,o.data FROM observations o JOIN plans p ON p.id::text=o.data->>'plan'
+        WHERE o.family='listings' AND p.scope='operation' AND p.kind IN ('history','daily')
+        AND o.data->>'url'=ANY(%s) AND o.data->>'channel'='net/'||(o.data->>'subject')
+        AND o.data->>'head'='false' AND o.data->>'status' IN ('ok','no_matching_links')
+        AND o.data->>'url'=o.data->>'final_url'
+        ORDER BY o.data->>'observed_at' DESC,o.id DESC"""
+    offered = set()
+    while True:
+        wanted = {}
+        for work in c.execute(pending_sql, (plan_id,)):
+            if work["position"] in offered:
+                continue
+            offered.add(work["position"])
+            target = work["target"]
+            if _news_page_number(target.get("url"), target["name"]) >= 2:
+                wanted.setdefault((target["name"], target["url"]), []).append(work)
+        if not wanted:
+            return
+        urls = sorted({url for _, url in wanted})
+        for row in c.execute(catalog_sql, (urls,)).fetchall():
+            saved = row["data"]
+            key = (saved["subject"], saved["url"])
+            if key not in wanted:
+                continue
+            number = _news_page_number(saved["url"], saved["subject"])
+            nav = saved.get("navigation")
+            if not isinstance(nav, list) or len(nav) > 1 or any(_news_page_number(n, key[0]) <= number for n in nav):
+                continue
+            if not isinstance(saved.get("candidates"), list) or not all(_news_article_candidate(hit) for hit in saved["candidates"]):
+                continue
+            try:
+                original = read("listings", row["id"])
+            except (FileNotFoundError, ValueError):
+                original = None
+            if original != saved or saved.get("id") != row["id"]:
+                print("saved listing could not be verified", row["id"], flush=True)
+                continue
+            for work in wanted.pop(key):
+                yield work, saved
+        # The worker has now queued any successors observed in this round.
+
+
+def reuse_history_page(target, plan, saved):
+    start, _ = entry(target)
+    result, follow = listing_work(target, plan, saved, start)
+    result.update(reused_listing=True, listing_observed_at=saved["observed_at"],
+                  listing_source_plan=saved["plan"])
+    candidates = saved["candidates"]
+    keys = [url_key(hit["url"]) for hit in candidates]
+    known = lookup(keys)
+    follow = [t for t in follow if t["type"] != "listing"]
+    hits = []
+    for hit, key in zip(candidates, keys):
+        if key in known:
+            hits.append(dict(url=hit["url"], status="known", known=True, capture_id=known[key]))
+        else:
+            # This is an ordinary article task with its own host wait and capture provenance.
+            follow.append(dict(type="selected_article", source="net", name=target["name"], listing_id=saved["id"],
+                               url=hit["url"], title=hit["title"], queue_key="archive-article/" + digest(key)))
+    result.update(hits=hits, known=len(hits))
     return result, follow

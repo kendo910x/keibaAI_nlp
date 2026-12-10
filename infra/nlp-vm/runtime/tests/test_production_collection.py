@@ -32,6 +32,67 @@ import routes
 
 
 class RawRouteTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1", "requires isolated PostgreSQL")
+    def test_held_history_follows_verified_saved_pages_without_searching(self):
+        import corpus
+        from profile_db import trial
+
+        self.assertTrue(trial())
+        name = "保存分試験"
+        seed = dict(type="horse", source="net", name=name, horse_id="horse-one")
+        start, selector = raw_pages.entry(seed)
+        def page(n):
+            return start + "&page=" + str(n)
+        def task(n, horse="horse-one"):
+            return dict(seed, type="page", horse_id=horse, url=page(n))
+        def article(n):
+            return dict(url="https://news.netkeiba.com/?pid=news_view&no=" + str(n), title="記事", date_label="2017年1月1日")
+
+        with (TemporaryDirectory() as folder, corpus.connect() as db, db.transaction(force_rollback=True),
+              patch.object(corpus, "connect", return_value=nullcontext(db)),
+              patch.object(jobs, "connect", return_value=nullcontext(Mock(wraps=db))),
+              patch.object(jobs, "ROOT", Path(folder)), patch.object(research, "ROOT", Path(folder)),
+              patch.object(research, "SERVER", True), patch.object(jobs, "execute") as external):
+            db.execute("CREATE TEMP TABLE route_waits (LIKE collection.route_waits INCLUDING ALL) ON COMMIT DROP")
+            source = jobs.create("daily", "original listing fixture", "operation", [], {})
+            ident = jobs.create("history", "saved page fixture", "operation",
+                                [seed, task(2), task(2, "horse-two"), task(5), task(6), task(7)], {"horse_search": "net"})
+
+            def save_page(n, **overrides):
+                record = dict(plan=source, subject=name, channel="net/" + name, observed_at=research.now(),
+                              url=page(n), final_url=page(n), head=False, day="2026-12-01", status="ok",
+                              selector=selector, candidates=[article(1)], navigation=[page(n + 1)])
+                return research.save("listings", {**record, **overrides})
+
+            two = save_page(2)
+            three = save_page(3, candidates=[article(1), article(2)])
+            save_page(5, status="http_403")
+            save_page(6, final_url=page(2))
+            corrupt = save_page(7)
+            (Path(folder) / "listings" / (corrupt["id"] + ".json")).write_text("{}", encoding="utf-8")
+            known = research.save("captures", dict(article(1), status="ok", body="本文", observed_at=research.now(),
+                                  version_id=research.digest(article(1)["url"] + "\n本文")))
+            db.execute("""INSERT INTO route_waits VALUES
+                ('net-news-search',now()+interval '24 hours','net_search_refused'),
+                ('news.netkeiba.com',now()+interval '12 hours','article_refused'),
+                ('*',now()+interval '1 hour','fixture common wait')""")
+            self.assertEqual(jobs.run(ident, steps=8)["items"], {"queued": 6})
+            db.execute("DELETE FROM route_waits WHERE source='*'")
+            self.assertEqual(jobs.run(ident, steps=1)["items"]["done"], 1)
+            after = jobs.run(ident, steps=10)
+            self.assertEqual(after["items"], {"done": 4, "queued": 7})
+            self.assertEqual(jobs.run(ident, steps=10)["items"], after["items"])
+            rows = db.execute("SELECT target,state,result FROM work_items WHERE plan_id=%s ORDER BY position", (ident,)).fetchall()
+            done = [w for w in rows if w["state"] == "done"]
+            self.assertCountEqual([w["result"]["observations"][0] for w in done],
+                                  [two["id"], two["id"], three["id"], three["id"]])
+            self.assertTrue(all(w["result"]["reused_listing"] and w["result"]["listing_source_plan"] == source
+                                and w["result"]["hits"][0]["capture_id"] == known["id"] and w["result"]["known"] == 1 for w in done))
+            self.assertCountEqual([w["target"]["url"] for w in rows if w["target"]["type"] == "selected_article"], [article(2)["url"]])
+            self.assertEqual({w["target"]["horse_id"] for w in rows if w["target"].get("url") == page(4)}, {"horse-one", "horse-two"})
+            self.assertTrue(db.execute("SELECT retry_at=now()+interval '24 hours' ok FROM route_waits WHERE source='net-news-search'").fetchone()["ok"])
+            external.assert_not_called()
+
     def test_news_session_rejects_different_origin_before_launch(self):
         session = routes.ListingBrowserSession()
         origin = "https://news.example.test/"
