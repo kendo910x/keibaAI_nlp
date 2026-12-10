@@ -25,7 +25,12 @@ from research import ROOT, SERVER, collection_policy, digest, links_only, now, r
 HEADERS = {"User-Agent": "KeibaNLPResearch/1.0"}
 REQUEST_INTERVAL_SECONDS = 1.0
 LAST_REQUEST = {}
+HOCHI_STORY = ("main .article__wrap > .article__content p.article__text",
+               "main .article__wrap h1.article__head", "main .article__wrap .article__date time")
+HOCHI_PREVIEW = ("main .article__wrap .preview__wrap .preview__detail p.preview__text",
+                 "main .article__wrap h1.preview__title", "main .article__wrap .preview__date time")
 PUBLIC_ARTICLE_LAYOUTS = {
+    ("hochi.news", "/articles/"): HOCHI_STORY,
     ("keiba.sponichi.co.jp", "/news/"): (
         ".article-topics p.article-texts", "h1.title-main-heading", "time"),
     ("www.keibalab.jp", "/topics/"): (
@@ -398,6 +403,23 @@ def known_articles(keys=()):
     return {key: version[1] for key, version in latest.items()}
 
 
+def hochi_read_more(paragraph, final_url):
+    wrapper = paragraph.find_parent(class_="preview__wrap")
+    link = wrapper.select_one("a.readmore__label[href]") if wrapper else None
+    if not link or link.get_text(strip=True) != "続きを読む":
+        return None
+    try:
+        dest = urlsplit(urljoin(final_url, link["href"]))
+    except ValueError:
+        return None
+    current = urlsplit(final_url)
+    if ((dest.scheme, dest.netloc, dest.path) == ("https", "hochi.news", current.path)
+            and parse_qsl(dest.query, keep_blank_values=True) == [("page", "1")]
+            and not dest.fragment and url_key(dest.geturl()) != url_key(final_url)):
+        return dest.geturl()
+    return None
+
+
 def article(subject, url, title, listing_id=None):
     start = time.monotonic()
     rec = dict(subject=subject, url=url, title=title, listing_id=listing_id,
@@ -427,13 +449,17 @@ def article(subject, url, title, listing_id=None):
         layout = next((selectors for (host, prefix), selectors in PUBLIC_ARTICLE_LAYOUTS.items()
                        if location.hostname == host and location.path.startswith(prefix)), None)
         if layout:
-            # Select the public story, including all its paragraphs on 馬トク.
+            # Exclude hidden text before selecting the publisher's paragraphs.
             for node in soup.select('[hidden], [aria-hidden=true], [style]'):
                 if node.attrs is not None and (node.has_attr("hidden") or node.get("aria-hidden") == "true"
-                        or re.search(r"display\s*:\s*none\b", node.get("style", ""), re.I)):
+                        or re.search(r"display\s*:\s*none\b|visibility\s*:\s*hidden\b", node.get("style", ""), re.I)):
                     node.decompose()
             parts = soup.select(layout[0])
-        else:
+            if layout == HOCHI_STORY and not parts:
+                parts = soup.select(HOCHI_PREVIEW[0])
+                layout = HOCHI_PREVIEW if parts else None
+                public_preview = bool(parts)
+        if not layout:
             main = next((node for selector in (".NewsArticle_Body", ".news_contents_area", ".entry-content",
                                                "[itemprop=articleBody]", "article")
                          if (node := soup.select_one(selector)) is not None), None)
@@ -475,6 +501,10 @@ def article(subject, url, title, listing_id=None):
                    source_classes=main.get("class", []))
         if layout:
             rec["source_selector"] = layout[0]
+        if layout == HOCHI_PREVIEW:
+            continuation = hochi_read_more(main, final)
+            if continuation and url_key(continuation) != url_key(url):
+                rec["public_continuation_url"] = continuation
     except (Unavailable, httpx.HTTPError, OSError, ValueError) as exc:
         rec["status"] = str(exc) or type(exc).__name__
         if article_endpoint_error(exc):
@@ -540,11 +570,20 @@ def capture_url(subject: str, url: str, title: str = "", revisit: bool = False, 
     key = url_key(url)
     prior_id = known_articles([key]).get(key)
     prior = read("captures", prior_id) if prior_id else None
+    if prior and not revisit:
+        location = urlsplit(prior.get("final_url") or url)
+        # The former generic articleBody selector kept just the first paragraph on these pages.
+        revisit = (location.hostname == "hochi.news" and location.path.startswith("/articles/")
+                   and prior.get("source_element") == "p" and "article__text" in (prior.get("source_classes") or [])
+                   and not prior.get("source_selector"))
     rec = prior if prior and not revisit else article(subject, url, title, listing_id)
-    return dict(capture_id=rec["id"], status=rec["status"], known=bool(prior and rec.get("version_id")==prior["version_id"]),
+    hit = dict(capture_id=rec["id"], status=rec["status"], known=bool(prior and rec.get("version_id")==prior["version_id"]),
                 revisited=bool(prior and revisit),retry_after=rec.get("retry_after"),service_failure=rec.get("service_failure",False),
                 deferred=rec.get("deferred"),
                 url=rec.get("final_url", url), title=rec["title"], chars=len(rec.get("body", "")))
+    if rec.get("public_continuation_url"):
+        hit["public_continuation_url"] = rec["public_continuation_url"]
+    return hit
 
 
 def excerpt(capture_id: str, offset: int = 0, length: int = 700) -> dict:

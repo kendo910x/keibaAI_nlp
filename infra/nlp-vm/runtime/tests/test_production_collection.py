@@ -33,6 +33,88 @@ import routes
 
 class RawRouteTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1", "requires isolated PostgreSQL")
+    def test_hochi_preview_and_old_single_paragraph_capture(self):
+        import corpus
+        from profile_db import trial
+
+        self.assertTrue(trial())
+        url = "https://hochi.news/articles/20261205-OHT1T50001.html"
+        full_url = url + "?page=1"
+        preview = """<main><div class="article__wrap"><div class="preview__wrap">
+          <h1 class="preview__title">競走記事</h1><div class="preview__date"><time>2026年12月5日</time></div>
+          <div class="preview__detail"><p class="preview__text">公開された冒頭。</p></div>
+          <a class="readmore__label" href="?page=1">続きを読む</a></div></div></main>"""
+        story = """<main><div class="article__wrap"><h1 class="article__head">競走記事</h1>
+          <div class="article__date"><time>2026年12月5日</time></div>
+          <div class="article__content"><p class="article__text" itemprop="articleBody">最初の段落。</p>
+          <p class="article__text">二番目の段落。</p><p class="article__text" hidden>非表示</p></div>
+          <aside><p class="article__text">関連記事</p></aside></div></main>"""
+        target = dict(type="selected_article", source="search", name="試験馬", title="競走記事",
+                      url=url, search_id="fixture-search", rank=3, queue_key="web-article/test")
+        with (TemporaryDirectory() as folder, corpus.connect() as db, db.transaction(force_rollback=True),
+              patch.object(corpus, "connect", return_value=nullcontext(db)),
+              patch.object(jobs, "connect", return_value=nullcontext(Mock(wraps=db))),
+              patch.object(research, "ROOT", Path(folder)), patch.object(jobs, "ROOT", Path(folder)),
+              patch.object(research, "SERVER", True), patch.object(routes, "SERVER", True),
+              patch.object(routes, "get_html", side_effect=lambda u: (u, BeautifulSoup(
+                  {url: preview, full_url: story}[u], "html.parser"))) as opened):
+            old_body = "競走記事\n最初の段落。"
+            old = research.save("captures", dict(url=full_url, final_url=full_url, title=target["title"],
+                body=old_body, version_id=research.digest(full_url + "\n" + old_body), status="ok",
+                source_element="p", source_classes=["article__text"], observed_at=research.now()))
+            plan = jobs.create("daily", "公開本文の回収", "operation", [target], {})
+            self.assertEqual(jobs.run(plan, steps=3)["items"], {"done": 2})
+            rows = db.execute("SELECT target,result FROM work_items WHERE plan_id=%s ORDER BY position", (plan,)).fetchall()
+            first = rows[0]["result"]["hits"][0]
+            second = rows[1]["result"]["hits"][0]
+            self.assertEqual((first["status"], second["status"]), ("partial", "ok"))
+            self.assertEqual(rows[1]["target"]["preview_capture_id"], first["capture_id"])
+            self.assertEqual(rows[1]["target"]["search_id"], target["search_id"])
+            self.assertEqual(rows[1]["target"]["url"], full_url)
+            first_raw = research.read("captures", first["capture_id"])
+            full_raw = research.read("captures", second["capture_id"])
+            self.assertEqual(first_raw["body"], "競走記事\n公開された冒頭。")
+            self.assertTrue(first_raw["truncated"])
+            self.assertEqual(full_raw["published_label"], "2026年12月5日")
+            self.assertEqual(full_raw["body"], "競走記事\n最初の段落。\n二番目の段落。")
+            self.assertTrue(second["revisited"])
+            for rec in (first_raw, full_raw, old):
+                saved = db.execute("SELECT body FROM versions WHERE id=%s", (rec["version_id"],)).fetchone()
+                self.assertEqual(saved["body"], rec["body"])
+            self.assertTrue(routes.capture_url("別の馬", full_url)["known"])
+            self.assertEqual([call.args[0] for call in opened.call_args_list], [url, full_url])
+
+            other_url = url.replace("50001", "50002")
+            denied = jobs.create("daily", "本文リンクが拒否された場合", "operation",
+                                 [{**target, "url": other_url}], {})
+            def reject_continuation(u):
+                if u == other_url:
+                    return u, BeautifulSoup(preview, "html.parser")
+                raise routes.Unavailable("http_403")
+            opened.side_effect = reject_continuation
+            before = opened.call_count
+            self.assertEqual(jobs.run(denied, steps=4)["items"], {"done": 1, "failed": 1})
+            self.assertEqual([call.args[0] for call in opened.call_args_list[before:]], [other_url, other_url + "?page=1"])
+            self.assertTrue(db.execute("SELECT 1 FROM route_waits WHERE source='hochi.news' AND retry_at>now()").fetchone())
+            self.assertTrue(db.execute("SELECT 1 FROM versions WHERE source_url=%s AND partial", (other_url,)).fetchone())
+
+    def test_hochi_preview_offers_only_the_displayed_public_link_to_the_same_story(self):
+        url = "https://hochi.news/articles/20261205-OHT1T50001.html"
+        for href, label in (("https://other.test/?page=1", "続きを読む"), ("/articles/other.html?page=1", "続きを読む"),
+                            ("?page=1", "ログインして続きを読む"), ("/login", "続きを読む"), ("?page=1&token=x", "続きを読む"),
+                            ("https://[invalid", "続きを読む")):
+            html = f"""<main><div class="article__wrap"><div class="preview__wrap"><h1 class="preview__title">記事</h1>
+              <div class="preview__detail"><p class="preview__text">一般公開の冒頭。</p></div>
+              <a class="readmore__label" href="{href}">{label}</a></div></div></main>"""
+            with (self.subTest(href=href, label=label), TemporaryDirectory() as folder,
+                  patch.object(research, "ROOT", Path(folder)), patch.object(research, "SERVER", False),
+                  patch.object(routes, "get_html", return_value=(url, BeautifulSoup(html, "html.parser"))) as opened):
+                rec = routes.article("試験馬", url, "記事")
+                self.assertEqual(rec["status"], "partial")
+                self.assertNotIn("public_continuation_url", rec)
+                opened.assert_called_once_with(url)
+
+    @unittest.skipUnless(os.environ.get("KEIBA_RAW_TRIAL_TEST") == "1", "requires isolated PostgreSQL")
     def test_held_history_follows_verified_saved_pages_without_searching(self):
         import corpus
         from profile_db import trial

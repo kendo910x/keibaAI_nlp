@@ -338,6 +338,13 @@ def execute(target, p, *, recover_orphan=False, news_session=None):
             "known": int(hit["known"]),
             "failed": int(not good and hit["status"] != "metadata_only"),
         }
+        if production and hit.get("public_continuation_url") and not target.get("preview_capture_id"):
+            # A public preview and its linked article each use the ordinary queue and source wait.
+            url = hit["public_continuation_url"]
+            context = {k: target[k] for k in ("source", "name", "horse_id", "search_id", "listing_id", "rank") if k in target}
+            origin = target.get("queue_key") or target["name"]
+            more.append(dict(context, type="selected_article", url=url, title=hit["title"],
+                             preview_capture_id=hit["capture_id"], queue_key="article-continuation/" + digest(origin + "\n" + url)))
         if production and hit["status"] in ("http_401", "http_403"):
             r["deferred"] = "article_refused"
         elif production and hit.get("deferred") == "article_transport":
