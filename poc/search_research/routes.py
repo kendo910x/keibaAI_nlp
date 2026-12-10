@@ -8,6 +8,8 @@ import re
 import socket
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, suppress
 from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from ipaddress import ip_address
@@ -199,11 +201,10 @@ def browser_http_evidence(response, page):
     return evidence
 
 
-def rendered_html(url, selector, *, http_evidence=None):
-    """Use the public page's visible DOM on a machine with Playwright and Edge."""
-    from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout, sync_playwright
+@contextmanager
+def _listing_context():
+    from playwright.sync_api import Error as BrowserError, sync_playwright
 
-    public_url(url)
     with sync_playwright() as p:
         try:
             executable = os.environ.get("KEIBA_BROWSER_EXECUTABLE")
@@ -211,9 +212,26 @@ def rendered_html(url, selector, *, http_evidence=None):
                                         if executable else {"channel": "msedge"}))
         except BrowserError as exc:
             raise Unavailable("browser_unavailable") from exc
-        page = browser.new_page(locale="ja-JP")
+        try:
+            try:
+                context = browser.new_context(locale="ja-JP")
+            except BrowserError as exc:
+                raise Unavailable("browser_unavailable") from exc
+            yield context
+        finally:
+            with suppress(BrowserError):
+                browser.close()
 
-        blocked=[]
+
+def _render_listing(context, url, selector, http_evidence):
+    from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
+
+    try:
+        page = context.new_page()
+    except BrowserError as exc:
+        raise Unavailable("browser_unavailable") from exc
+    try:
+        blocked = []
         def guard(route):
             request = route.request
             if request.resource_type in ("image", "font", "media"):
@@ -244,8 +262,81 @@ def rendered_html(url, selector, *, http_evidence=None):
         except BrowserTimeout:
             pass
         final_url, html = page.url, page.content()
-        browser.close()
+    finally:
+        # The context is private to this serial reader. Close any popup as well as the listing.
+        for opened in context.pages:
+            with suppress(BrowserError):
+                opened.close()
+    if context.pages:
+        raise Unavailable("browser_unavailable")
     return final_url, BeautifulSoup(html, "html.parser")
+
+
+def rendered_html(url, selector, *, http_evidence=None):
+    """One-shot rendering for callers without a collection session."""
+    public_url(url)
+    with _listing_context() as context:
+        return _render_listing(context, url, selector, http_evidence)
+
+
+def _origin(url):
+    part = urlsplit(url)
+    return part.scheme, part.hostname, part.port or (443 if part.scheme == "https" else 80)
+
+
+class ListingBrowserSession:
+    """Keep the browser's own anonymous context between successful same-origin listings."""
+
+    def __init__(self):
+        self._executor = None
+        self._resources = ExitStack()
+        self._context = None
+        self._site = None
+
+    @property
+    def is_open(self):
+        return self._executor is not None
+
+    def read(self, start_url, url, selector, http_evidence):
+        public_url(url)
+        site = _origin(start_url)
+        if _origin(url) != site or (self._site is not None and site != self._site):
+            raise Unavailable("unexpected_listing_origin")
+        if self._executor is None:
+            # The worker also uses asyncio.run for Yahoo. Sync Playwright must stay on its own thread.
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="news-browser")
+        try:
+            return self._executor.submit(self._read, site, url, selector, http_evidence).result()
+        except BaseException:
+            self.close()
+            raise
+
+    def _read(self, site, url, selector, http_evidence):
+        reused = self._context is not None
+        if not reused:
+            self._context = self._resources.enter_context(_listing_context())
+            self._site = site
+        try:
+            final, soup = _render_listing(self._context, url, selector, http_evidence)
+        finally:
+            if "status" in http_evidence:
+                http_evidence["session_reused"] = reused
+        if _origin(final) != site:
+            self._release_context()
+        return final, soup
+
+    def _release_context(self):
+        self._context = None
+        self._site = None
+        self._resources.close()
+
+    def close(self):
+        if self._executor is not None:
+            try:
+                self._executor.submit(self._release_context).result()
+            finally:
+                self._executor.shutdown()
+                self._executor = None
 
 
 def anchor_rows(soup, selector, base):

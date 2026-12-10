@@ -117,7 +117,7 @@ def navigation_day(raw, observed):
     return None
 
 
-def page_step(target, plan):
+def page_step(target, plan, *, news_session=None):
     start, selector = entry(target)
     url = target.get("url", start)
     source = target["source"]
@@ -136,7 +136,9 @@ def page_step(target, plan):
     )
     http_evidence = {}
     try:
-        if source == "net":
+        if source == "net" and news_session is not None:
+            final, soup = news_session.read(start, url, selector, http_evidence)
+        elif source == "net":
             final, soup = rendered_html(url, selector, http_evidence=http_evidence)
         else:
             final, soup = get_html(url)

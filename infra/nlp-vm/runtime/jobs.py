@@ -1,7 +1,7 @@
 """Finite plans and durable cursors. The caller chooses the plan; there is no automatic start."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, nullcontext
 import asyncio
 import fcntl
 import gzip
@@ -24,7 +24,7 @@ import raw_control
 import raw_pages
 from corpus import connect, postgres_text
 from research import ROOT, digest, interpret, interpretation_config, read, require_interpretation
-from routes import capture_url, collect, history_roster_file
+from routes import ListingBrowserSession, capture_url, collect, history_roster_file
 
 JST = ZoneInfo("Asia/Tokyo")
 TERMINAL = ("done", "partial", "failed")
@@ -303,14 +303,14 @@ def interpretation(captures=None, limit=None, scope="bounded"):
     )
 
 
-def execute(target, p, *, recover_orphan=False):
+def execute(target, p, *, recover_orphan=False, news_session=None):
     typ = target["type"]
     more = []
     production = p["scope"] == "operation" and p["kind"] in ("history","daily")
     if p["kind"] in ("history","daily") and target.get("source") == "yahoo" and typ in ("horse", "horse_web", "web_refine"):
         return asyncio.run(horse_search.step(target, p))
     if production and typ in ("horse","media","page"):
-        result, more = raw_pages.page_step(target,p)
+        result, more = raw_pages.page_step(target, p, news_session=news_session)
         if target.get("source") == "net" and result["route_status"] in ("http_401", "http_403"):
             result["deferred"] = "net_search_refused"
         return result, more
@@ -546,10 +546,11 @@ def retry_failed(ident):
     )
 
 
-def run(ident, steps=None, respect_stop=False):
+def run(ident, steps=None, respect_stop=False, *, news_session=None):
     if steps is not None and steps < 1:
         raise ValueError("steps must be positive")
-    with connect() as c:
+    session_scope = closing(ListingBrowserSession()) if news_session is None else nullcontext(news_session)
+    with connect() as c, session_scope as browser:
         c.autocommit = True
         if not c.execute(
             "SELECT pg_try_advisory_lock(hashtextextended(%s,0)) acquired",
@@ -588,6 +589,11 @@ def run(ident, steps=None, respect_stop=False):
                 priority = """(SELECT count(*) FROM work_items done WHERE done.plan_id=w.plan_id
                     AND done.state IN ('done','failed','partial') AND done.target->>'origin'=w.target->>'origin'), position"""
             if collecting:
+                # A refusal recorded by the other worker also ends this worker's idle news session.
+                if browser.is_open and c.execute(
+                    "SELECT 1 FROM route_waits WHERE source IN ('*','net-news-search') AND retry_at>now() LIMIT 1"
+                ).fetchone():
+                    browser.close()
                 eligible = f"""SELECT * FROM work_items w WHERE plan_id=%s AND state IN ('queued','working')
                     AND (ready_at IS NULL OR ready_at<=now()) AND NOT EXISTS
                     (SELECT FROM route_waits h WHERE h.source IN ('*',{raw_control.WAIT_SOURCE_SQL}) AND h.retry_at>now())"""
@@ -624,6 +630,7 @@ def run(ident, steps=None, respect_stop=False):
                     c.execute("UPDATE plans SET state='waiting' WHERE id=%s",(ident,))
                     if steps is not None:
                         break
+                    browser.close()
                     time.sleep(15)
                     continue
                 counts = c.execute(
@@ -671,7 +678,8 @@ def run(ident, steps=None, respect_stop=False):
                     raise OSError("Insufficient disk space to save a collection unit")
                 with plan_actor(p):
                     interrupted = item["state"] == "working" or bool((item["result"] or {}).get("service_failure"))
-                    result, more = execute(item["target"], p, recover_orphan=fixed and interrupted)
+                    result, more = execute(item["target"], p, recover_orphan=fixed and interrupted,
+                                           news_session=browser)
                 bad = result.get("route_status") not in (
                     "ok",
                     "partial",

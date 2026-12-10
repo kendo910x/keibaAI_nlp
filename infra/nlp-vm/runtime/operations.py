@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 import time
@@ -9,6 +10,7 @@ import uuid
 from corpus import connect
 from jobs import JST, TERMINAL, add_targets, create, daily, interpretation, pending_captures, run
 from research import ROOT, require_interpretation
+from routes import ListingBrowserSession
 import raw_control
 
 
@@ -137,17 +139,23 @@ def collection_status():
 
 
 def daily_workers():
-    while True:
-        with connect() as c:
-            if not raw_control.allowed(c,"daily"):
+    with closing(ListingBrowserSession()) as browser:
+        while True:
+            with connect() as c:
+                if not raw_control.allowed(c,"daily"):
+                    return
+            ids = outstanding("daily")
+            if not ids:
                 return
-        ids = outstanding("daily")
-        if not ids:
-            return
-        for ident in ids:
-            result=run(str(ident),steps=8,respect_stop=True)
-            if result["state"] in ("waiting","already_running"):
-                time.sleep(5)
+            waiting = True
+            for ident in ids:
+                result = run(str(ident), steps=8, respect_stop=True, news_session=browser)
+                if result["state"] in ("waiting", "already_running"):
+                    time.sleep(5)
+                else:
+                    waiting = False
+            if waiting:
+                browser.close()
 
 
 def due_daily():
