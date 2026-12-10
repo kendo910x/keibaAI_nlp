@@ -619,6 +619,13 @@ def recover_news_recheck(c, marker):
     return True
 
 
+def discard_held_news_session(c, browser):
+    if browser.has_state and c.execute(
+        "SELECT 1 FROM route_waits WHERE source IN ('*','net-news-search') AND retry_at>now() LIMIT 1"
+    ).fetchone():
+        browser.close()
+
+
 def run(ident, steps=None, respect_stop=False, *, news_session=None):
     if steps is not None and steps < 1:
         raise ValueError("steps must be positive")
@@ -629,6 +636,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
             "SELECT pg_try_advisory_lock(hashtextextended(%s,0)) acquired",
             (str(ident),),
         ).fetchone()["acquired"]:
+            discard_held_news_session(c, browser)
             return {"state": "already_running", "id": str(ident)}
         p = c.execute("SELECT * FROM plans WHERE id=%s", (ident,)).fetchone()
         if not p:
@@ -638,6 +646,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
         if p["kind"] == "interpret":
             require_interpretation()
         if collecting and not raw_control.allowed(c,p["kind"],p):
+            browser.close()
             return status(ident)
         if p["state"] in TERMINAL:
             return status(ident)
@@ -647,6 +656,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
             (ident,),
         )
         if not started.rowcount:
+            browser.close()
             return status(ident)
         n = 0
         last_archive_wait = None
@@ -657,6 +667,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                 "SELECT stop_requested FROM plans WHERE id=%s", (ident,)
             ).fetchone()["stop_requested"]
             if stop or (collecting and not raw_control.allowed(c,p["kind"])):
+                browser.close()
                 c.execute("UPDATE plans SET state='paused',updated_at=now() WHERE id=%s", (ident,))
                 break
             priority = "position"
@@ -669,10 +680,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
             marker = None
             if collecting:
                 # A refusal recorded by the other worker also ends this worker's idle news session.
-                if browser.is_open and c.execute(
-                    "SELECT 1 FROM route_waits WHERE source IN ('*','net-news-search') AND retry_at>now() LIMIT 1"
-                ).fetchone():
-                    browser.close()
+                discard_held_news_session(c, browser)
                 eligible = f"""SELECT * FROM work_items w WHERE plan_id=%s AND state IN ('queued','working')
                     AND (ready_at IS NULL OR ready_at<=now()) AND NOT EXISTS
                     (SELECT FROM route_waits h WHERE h.source IN ('*',{raw_control.WAIT_SOURCE_SQL}) AND h.retry_at>now())"""
@@ -722,7 +730,7 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                     c.execute("UPDATE plans SET state='waiting' WHERE id=%s",(ident,))
                     if steps is not None:
                         break
-                    browser.close()
+                    browser.suspend()
                     time.sleep(15)
                     continue
                 counts = c.execute(
@@ -772,10 +780,14 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                 news_lock.callback(c.execute, "SELECT pg_advisory_unlock(hashtextextended('collection/net-news-search',0))")
                 with c.transaction():
                     if c.execute("SELECT 1 FROM route_waits WHERE source IN ('*','net-news-search') AND retry_at>now() LIMIT 1").fetchone():
+                        if browser.has_state:
+                            browser.close()
                         continue
                     previous = c.execute("""SELECT reason FROM route_waits WHERE source='net-news-search'
                         AND (reason='net_search_refused' OR reason LIKE 'net_search_recheck/%') FOR UPDATE""").fetchone()
                     if previous:
+                        if browser.has_state:
+                            browser.close()
                         current = c.execute("SELECT stop_requested FROM plans WHERE id=%s", (ident,)).fetchone()
                         if not raw_control.allowed(c, p["kind"], current):
                             continue
@@ -888,7 +900,9 @@ def run(ident, steps=None, respect_stop=False, *, news_session=None):
                         "UPDATE plans SET state='paused',stop_requested=true,error=%s WHERE id=%s",
                         (result["error"], ident),
                     )
-            if result.get("route_status") == "access_denied_page" and browser.is_open:
+            if browser.has_state and (result.get("service_failure") or
+                    (saved_page is None and target.get("source") == "net" and target["type"] in ("horse", "page")
+                     and result.get("route_status") not in ("ok", "no_matching_links"))):
                 browser.close()
             if pause:
                 break

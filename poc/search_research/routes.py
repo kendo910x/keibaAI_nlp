@@ -166,12 +166,14 @@ def browser_http_evidence(response, page):
     """Describe the main navigation without retaining cookies, raw headers or error text."""
     from playwright.sync_api import Error as BrowserError
 
-    evidence = {"status": response.status, "cookie_sent": None}
+    evidence = {"status": response.status, "cookie_sent": None, "response_sets_cookie": None}
     try:
         # The ordinary request.headers mapping omits security-related headers.
         evidence["cookie_sent"] = bool(response.request.header_value("cookie"))
     except BrowserError:
         pass
+    with suppress(BrowserError):
+        evidence["response_sets_cookie"] = bool(response.header_values("set-cookie"))
     if response.status not in (401, 403):
         return evidence
 
@@ -342,20 +344,25 @@ class ListingBrowserSession:
         self._resources = ExitStack()
         self._context = None
         self._site = None
+        self._idle_cookies = []
 
     @property
     def is_open(self):
         return self._executor is not None
 
+    @property
+    def has_state(self):
+        return self.is_open or bool(self._idle_cookies)
+
     def read(self, start_url, url, selector, http_evidence):
-        public_url(url)
-        site = _origin(start_url)
-        if _origin(url) != site or (self._site is not None and site != self._site):
-            raise Unavailable("unexpected_listing_origin")
-        if self._executor is None:
-            # The worker also uses asyncio.run for Yahoo. Sync Playwright must stay on its own thread.
-            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="news-browser")
         try:
+            public_url(url)
+            site = _origin(start_url)
+            if _origin(url) != site or (self._site is not None and site != self._site):
+                raise Unavailable("unexpected_listing_origin")
+            if self._executor is None:
+                # The worker also uses asyncio.run for Yahoo. Sync Playwright must stay on its own thread.
+                self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="news-browser")
             return self._executor.submit(self._read, site, url, selector, http_evidence).result()
         except BaseException:
             self.close()
@@ -363,14 +370,28 @@ class ListingBrowserSession:
 
     def _read(self, site, url, selector, http_evidence):
         reused = self._context is not None
+        restored = False
         if not reused:
             self._context = self._resources.enter_context(_listing_context())
             self._site = site
+            current_time = time.time()
+            valid = [cookie for cookie in self._idle_cookies
+                     if cookie["expires"] == -1 or cookie["expires"] > current_time]
+            self._idle_cookies = []
+            if valid:
+                try:
+                    self._context.add_cookies(valid)
+                except Exception:
+                    # Validation errors can contain cookie data. Keep it out of observations.
+                    raise Unavailable("browser_unavailable") from None
+                restored = True
         try:
             final, soup = _render_listing(self._context, url, selector, http_evidence)
         finally:
             if "status" in http_evidence:
                 http_evidence["session_reused"] = reused
+                if restored:
+                    http_evidence["idle_cookies_restored"] = True
         if _origin(final) != site:
             self._release_context()
         return final, soup
@@ -380,7 +401,34 @@ class ListingBrowserSession:
         self._site = None
         self._resources.close()
 
+    def _site_cookies(self):
+        if self._context is None:
+            return []
+        host = self._site[1]
+        # Include other paths on this host; Chromium applies domain, path, expiry and partition attributes.
+        return [cookie for cookie in self._context.cookies()
+                if host == cookie["domain"].lstrip(".")
+                or (cookie["domain"].startswith(".") and host.endswith(cookie["domain"]))]
+
+    def suspend(self):
+        """End a normal idle browser while keeping only this worker's same-site cookies in memory."""
+        if not self.is_open:
+            return
+        site = self._site
+        try:
+            cookies = self._executor.submit(self._site_cookies).result()
+        except Exception:
+            # Cookie state is optional; a failed export must leave no state or exception payload behind.
+            cookies = []
+        finally:
+            self.close()
+        if cookies:
+            self._site = site
+            self._idle_cookies = cookies
+
     def close(self):
+        self._idle_cookies = []
+        self._site = None
         if self._executor is not None:
             try:
                 self._executor.submit(self._release_context).result()

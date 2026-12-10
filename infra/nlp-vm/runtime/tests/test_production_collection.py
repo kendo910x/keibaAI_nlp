@@ -9,9 +9,10 @@ import sys
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie
 from tempfile import TemporaryDirectory
 from uuid import uuid4
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -166,6 +167,21 @@ class HistoricalNewsRetryTests(unittest.TestCase):
         self.assertEqual(browser.read.call_count, 2)
         self.assertEqual(self.db.execute("SELECT count(*) n FROM observations").fetchone()["n"], 1)
 
+    def test_suspended_browser_state_is_cleared_at_refusal_or_explicit_stop(self):
+        for reason in ("shared refusal", "plan stopped", "history paused"):
+            with self.subTest(reason=reason):
+                self.db.execute("DELETE FROM route_waits")
+                self.db.execute("UPDATE plans SET stop_requested=%s WHERE id=%s", (reason == "plan stopped", self.history))
+                self.db.execute("UPDATE collection_control SET history_paused=%s", (reason == "history paused",))
+                if reason == "shared refusal":
+                    self.hold(300)
+                browser = Mock(is_open=False, has_state=True)
+                browser.close.side_effect = lambda: setattr(browser, "has_state", False)
+                jobs.run(self.history, steps=1, news_session=browser)
+                browser.read.assert_not_called()
+                browser.close.assert_called_once()
+                self.assertFalse(browser.has_state)
+
     def crash_after_recording_refusal(self):
         self.hold(-1)
         browser = Mock(is_open=False)
@@ -205,9 +221,12 @@ class HistoricalNewsRetryTests(unittest.TestCase):
 
     def test_successful_transport_with_a_denial_notice_closes_session_and_keeps_roster_pending(self):
         self.hold(-1)
-        browser = Mock(is_open=True)
-        browser.close.side_effect = lambda: setattr(browser, "is_open", False)
+        browser = Mock(is_open=False, has_state=False)
+        def close():
+            browser.is_open = browser.has_state = False
+        browser.close.side_effect = close
         def denial(start, url, selector, evidence):
+            browser.is_open = browser.has_state = True
             evidence.update(status=200, session_reused=True, _denial_label_location="heading")
             return url, BeautifulSoup("<h1>403 Forbidden</h1><p>private marker</p>", "html.parser")
         browser.read.side_effect = denial
@@ -452,9 +471,17 @@ class RawRouteTests(unittest.TestCase):
         second = "session=fixture-replacement"
         issued = {"/history-one": first, "/set": first, "/rotate": second,
                   "/expire": "session=; Max-Age=0", "/empty": first}
-        expected = {"/history-one": None, "/history-two": first, "/set": None, "/rotate": first,
+        expected = {"/history-one": None, "/history-two": first, "/set": None, "/peer": first, "/rotate": first,
                     "/expire": second, "/empty": None, "/denied": first}
         received = []
+        browsers = []
+        launch = routes._listing_context
+
+        @contextmanager
+        def observe_browser():
+            with launch() as context:
+                browsers.append(context.browser)
+                yield context
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -479,6 +506,8 @@ class RawRouteTests(unittest.TestCase):
 
         def no_browser_thread():
             self.assertFalse(any(t.name.startswith("news-browser") for t in threading.enumerate()))
+            self.assertTrue(browsers)
+            self.assertFalse(any(b.is_connected() for b in browsers))
 
         with (ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, TemporaryDirectory() as folder,
               corpus.connect() as db, db.transaction(force_rollback=True), ExitStack() as stack):
@@ -499,17 +528,47 @@ class RawRouteTests(unittest.TestCase):
             for module in (jobs, research):
                 stack.enter_context(patch.object(module, "ROOT", Path(folder)))
             stack.enter_context(patch.object(research, "SERVER", True))
+            stack.enter_context(patch.object(routes, "_listing_context", new=observe_browser))
             stack.enter_context(patch.object(routes, "public_url", side_effect=only_fixture))
             stack.enter_context(patch.object(routes, "pace", side_effect=only_fixture))
             stack.enter_context(patch.object(raw_pages, "entry", side_effect=lambda t: (origin + "/" + t["name"], "main")))
             history = jobs.create("history", "news history fixture", "operation", [target("history-one"), target("history-two")], {})
-            self.assertEqual(jobs.run(history, steps=2)["state"], "done")
+            def delay(plan, name):
+                db.execute("""UPDATE work_items SET ready_at=now()+interval '1 hour'
+                    WHERE plan_id=%s AND target->>'name'=%s""", (plan, name))
+
+            def release(plan, name):
+                db.execute("UPDATE work_items SET ready_at=NULL WHERE plan_id=%s AND target->>'name'=%s", (plan, name))
+
+            delay(history, "history-two")
+            def history_wait(_):
+                no_browser_thread()
+                self.assertEqual(received, [("/history-one", None)])
+                release(history, "history-two")
+
+            with patch.object(jobs, "time") as history_clock:
+                history_clock.sleep.side_effect = history_wait
+                self.assertEqual(jobs.run(history)["state"], "done")
+                history_clock.sleep.assert_called_once()
             no_browser_thread()
 
             yahoo = dict(type="horse", source="yahoo", name="separate async search")
             first_plan = jobs.create("daily", "news day one", "operation", [target("set"), yahoo, target("rotate")], {})
+            peer_plan = jobs.create("daily", "another ready daily plan", "operation", [target("peer")], {})
             next_plan = jobs.create("daily", "news day two", "operation", [target(n) for n in ("expire", "empty", "denied", "held")], {})
-            with (patch.object(operations, "outstanding", side_effect=[[first_plan], [next_plan], [next_plan], []]),
+            delay(first_plan, "rotate")
+            polls = iter(([first_plan, peer_plan], [first_plan], None, [next_plan], [next_plan], []))
+            def outstanding(_):
+                plans = next(polls)
+                if plans is None:
+                    # A complete pass found no eligible work. The next poll must run without Chromium.
+                    no_browser_thread()
+                    self.assertEqual(received, list(expected.items())[:4])
+                    release(first_plan, "rotate")
+                    return [first_plan]
+                return plans
+
+            with (patch.object(operations, "outstanding", side_effect=outstanding),
                   patch.object(operations, "time"), patch.object(jobs.horse_search, "step",
                   new=AsyncMock(return_value=({"route_status": "ok"}, []))) as yahoo_search):
                 operations.daily_workers()
@@ -521,7 +580,7 @@ class RawRouteTests(unittest.TestCase):
                                  FROM route_waits WHERE source='net-news-search'""").fetchone()
             self.assertEqual(hold, {"reason": "net_search_refused", "respected": True})
             observations = db.execute("""SELECT data FROM observations WHERE family='listings'
-                AND data->>'plan' = ANY(%s)""", ([history, first_plan, next_plan],)).fetchall()
+                AND data->>'plan' = ANY(%s)""", ([history, first_plan, peer_plan, next_plan],)).fetchall()
             self.assertEqual(len(observations), len(expected))
             for row in observations:
                 saved = row["data"]
@@ -531,9 +590,92 @@ class RawRouteTests(unittest.TestCase):
                 self.assertNotIn("fixture-replacement", json.dumps(saved))
                 self.assertEqual(saved["http_evidence"], {"status": 403 if path == "/denied" else 200,
                                  "cookie_sent": expected[path] is not None,
+                                 "response_sets_cookie": path in issued,
                                  **({"notice_state": "unrecognized", "redirected": False,
                                      "final_same_origin": True} if path == "/denied" else {}),
-                                 "session_reused": path not in ("/set", "/history-one")})
+                                 **({"idle_cookies_restored": True} if path in ("/history-two", "/rotate") else {}),
+                                 "session_reused": path not in ("/set", "/history-one", "/history-two", "/rotate")})
+
+    @unittest.skipUnless(os.environ.get("KEIBA_BROWSER_EXECUTABLE"), "requires Chromium and Playwright")
+    def test_suspended_anonymous_browser_respects_cookie_expiry_path_and_close(self):
+        first = "fixture-first"
+        replacement = "fixture-replacement"
+        issue = ["session=" + first + "; Path=/; HttpOnly",
+                 "section=fixture-section; Path=/news/; HttpOnly",
+                 "short=fixture-expiring; Path=/; Max-Age=5; HttpOnly"]
+        issued = {"/issue": issue, "/news/rotate": ["session=" + replacement + "; Path=/; HttpOnly"],
+                  "/news/drop": ["session=; Path=/; Max-Age=0", "section=; Path=/news/; Max-Age=0"],
+                  "/denied": ["error=fixture-refusal; Path=/; HttpOnly"]}
+        received = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/favicon.ico":
+                    self.send_error(404)
+                    return
+                cookies = SimpleCookie(self.headers.get("Cookie") or "")
+                received.append((self.path, {key: value.value for key, value in cookies.items()}))
+                self.send_response(403 if self.path == "/denied" else 200)
+                self.send_header("Content-Type", "text/html")
+                for header in issued.get(self.path, ()):
+                    self.send_header("Set-Cookie", header)
+                self.end_headers()
+                self.wfile.write(b"<main>listing</main>")
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server, ExitStack() as stack:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            stack.callback(thread.join)
+            stack.callback(server.shutdown)
+            origin = f"http://127.0.0.1:{server.server_port}"
+            def local_only(url):
+                self.assertTrue(url.startswith(origin + "/"), url)
+            stack.enter_context(patch.object(routes, "public_url", side_effect=local_only))
+            stack.enter_context(patch.object(routes, "pace", side_effect=local_only))
+            session = stack.enter_context(closing(routes.ListingBrowserSession()))
+
+            def read(path, expected_cookies, *, restored=False, reused=False):
+                evidence = {}
+                before = len(received)
+                if path == "/denied":
+                    with self.assertRaisesRegex(routes.Unavailable, "http_403"):
+                        session.read(origin, origin + path, "main", evidence)
+                else:
+                    session.read(origin, origin + path, "main", evidence)
+                self.assertEqual(received[before:], [(path, expected_cookies)])
+                self.assertEqual(evidence["cookie_sent"], bool(expected_cookies))
+                self.assertEqual(evidence["response_sets_cookie"], path in issued)
+                self.assertEqual(evidence["session_reused"], reused)
+                if restored:
+                    self.assertIs(evidence["idle_cookies_restored"], True)
+                else:
+                    self.assertNotIn("idle_cookies_restored", evidence)
+                self.assertNotIn("fixture-", json.dumps(evidence))
+
+            read("/issue", {})
+            read("/news/before", {"session": first, "section": "fixture-section", "short": "fixture-expiring"}, reused=True)
+            session.suspend()
+            self.assertFalse(session.is_open)
+            self.assertTrue(session.has_state)
+            self.assertFalse(any(t.name.startswith("news-browser") for t in threading.enumerate()))
+            # Advance past the real browser cookie lifetime while the browser is closed.
+            threading.Event().wait(5.3)
+            self.assertEqual(len(received), 2)
+            read("/public", {"session": first}, restored=True)
+            read("/news/rotate", {"session": first, "section": "fixture-section"}, reused=True)
+            session.suspend()
+            read("/news/drop", {"session": replacement, "section": "fixture-section"}, restored=True)
+            session.suspend()
+            read("/denied", {})
+            self.assertFalse(session.has_state)
+            read("/issue", {})
+            session.suspend()
+            session.close()
+            self.assertFalse(session.has_state)
+            read("/news/fresh", {})
 
     @unittest.skipUnless(os.environ.get("KEIBA_BROWSER_EXECUTABLE"), "requires Chromium and Playwright")
     def test_explicit_denial_must_be_visible_in_the_rendered_page(self):
@@ -629,27 +771,31 @@ class RawRouteTests(unittest.TestCase):
         self.assertEqual(received, [("/plain", False), ("/denied", True), ("/ok", False)])
         self.assertEqual(records[0]["retry_after"], "90000")
         self.assertEqual(records[0]["http_evidence"], dict(status=403, cookie_sent=False,
+                         response_sets_cookie=True,
                          redirected=False, final_same_origin=True,
                          reference_source="x-request-id", reference_id="fixture-request-123",
                          displayed_notice="access_denied"))
         self.assertEqual(records[1]["http_evidence"], dict(status=403, cookie_sent=True,
+                         response_sets_cookie=False,
                          redirected=True, final_same_origin=True,
                          reference_source="error_page", reference_id=reference, displayed_notice="too_many_requests"))
-        self.assertEqual(records[2]["http_evidence"], dict(status=200, cookie_sent=False))
+        self.assertEqual(records[2]["http_evidence"], dict(status=200, cookie_sent=False, response_sets_cookie=False))
 
     @unittest.skipUnless(os.environ.get("KEIBA_BROWSER_EXECUTABLE"), "requires Playwright")
     def test_unavailable_browser_evidence_is_unknown(self):
         from playwright.sync_api import Error
         response = Mock(status=403, headers={"x-request-id": "private value / not an id"})
         response.request.header_value.side_effect = Error("closed")
+        response.header_values.side_effect = Error("closed")
         page = Mock()
         page.locator.return_value.evaluate.side_effect = Error("detached")
         self.assertEqual(routes.browser_http_evidence(response, page),
-                         dict(status=403, cookie_sent=None, notice_state="unavailable"))
+                         dict(status=403, cookie_sent=None, response_sets_cookie=None, notice_state="unavailable"))
 
     def test_error_page_only_retains_public_reason_phrase(self):
         response = Mock(status=403, headers={})
         response.request.header_value.return_value = None
+        response.header_values.return_value = []
         page = Mock()
         for text, expected in (
             ("Forbidden\n自動アクセスを制限しています\nprivate-fixture",
@@ -661,7 +807,7 @@ class RawRouteTests(unittest.TestCase):
             with self.subTest(text=text):
                 page.locator.return_value.evaluate.return_value = text
                 self.assertEqual(routes.browser_http_evidence(response, page),
-                                 {"status": 403, "cookie_sent": False, **expected})
+                                 {"status": 403, "cookie_sent": False, "response_sets_cookie": False, **expected})
 
     def test_article_transport_scope(self):
         self.assertTrue(routes.article_endpoint_error(httpx.ReadTimeout("timed out")))

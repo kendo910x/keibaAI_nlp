@@ -155,7 +155,7 @@ def daily_workers():
                 else:
                     waiting = False
             if waiting:
-                browser.close()
+                browser.suspend()
 
 
 def due_daily():
